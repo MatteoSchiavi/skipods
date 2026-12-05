@@ -1,0 +1,245 @@
+package com.example.recording
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.ServiceInfo
+import android.os.BatteryManager
+import android.os.Build
+import android.os.IBinder
+import android.os.PowerManager
+import android.os.SystemClock
+import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
+import com.example.ApexSkiApplication
+import com.example.MainActivity
+import com.example.R
+import com.example.synchronization.ClockAnchorReason
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+
+/**
+ * Foreground service keeping IMU, barometer, and AirPods acquisition alive with screen off.
+ * Scopes PARTIAL_WAKE_LOCK strictly to active recording and monitors battery/clock changes.
+ */
+class RecordingForegroundService : Service() {
+
+  companion object {
+    const val CHANNEL_ID = "apex_ski_recording_channel"
+    const val NOTIFICATION_ID = 4101
+    const val ACTION_START = "com.example.action.START_RECORDING_SERVICE"
+    const val ACTION_STOP = "com.example.action.STOP_RECORDING_SERVICE"
+  }
+
+  private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+  private var wakeLock: PowerManager.WakeLock? = null
+  private var monitorJob: Job? = null
+  private var systemReceiver: BroadcastReceiver? = null
+
+  private val app: ApexSkiApplication
+    get() = application as ApexSkiApplication
+
+  override fun onCreate() {
+    super.onCreate()
+    createNotificationChannel()
+    registerSystemReceivers()
+  }
+
+  override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+    if (intent?.action == ACTION_STOP) {
+      scope.launch {
+        app.sessionRecorder.stopSession()
+        stopSelf()
+      }
+      return START_NOT_STICKY
+    }
+
+    val notification = buildNotification(app.sessionRecorder.state.value)
+    val fgsTypes = computeForegroundServiceTypes()
+    ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fgsTypes)
+
+    acquireWakeLock()
+    startMonitoringLoop()
+    return START_STICKY
+  }
+
+  private fun computeForegroundServiceTypes(): Int {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+      return 0
+    }
+    var types = ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+    if (app.connectionManager.hasBluetoothPermissions()) {
+      types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+    }
+    return types
+  }
+
+  private fun acquireWakeLock() {
+    if (wakeLock?.isHeld == true) return
+    val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+    wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "ApexSki:ImuRecorderWakeLock").apply {
+      setReferenceCounted(false)
+      acquire(12 * 60 * 60 * 1000L) // Safety ceiling 12h, explicitly released in onDestroy
+    }
+  }
+
+  private fun startMonitoringLoop() {
+    monitorJob?.cancel()
+    monitorJob = scope.launch {
+      var ticks = 0
+      while (isActive) {
+        val state = app.sessionRecorder.state.value
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        nm.notify(NOTIFICATION_ID, buildNotification(state))
+
+        if (state.isRecording && ticks % 15 == 0) {
+          // Every 30 seconds: record clock anchor + battery/health snapshot without extra BT requests
+          app.sessionRecorder.recordClockAnchor(ClockAnchorReason.PERIODIC)
+          app.sessionRecorder.recordBatteryHealth(sampleBatteryAndHealth(state))
+        }
+        if (!state.isRecording && ticks > 2) {
+          stopSelf()
+          break
+        }
+        ticks++
+        delay(2000L)
+      }
+    }
+  }
+
+  private fun sampleBatteryAndHealth(state: RecorderLiveState): BatteryHealthSample {
+    val batteryIntent = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+    val level = batteryIntent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+    val scale = batteryIntent?.getIntExtra(BatteryManager.EXTRA_SCALE, 100)?.coerceAtLeast(1) ?: 100
+    val pct = if (level >= 0) (level * 100) / scale else -1
+    val tempTenths = batteryIntent?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, Int.MIN_VALUE) ?: Int.MIN_VALUE
+    val tempC = if (tempTenths != Int.MIN_VALUE) tempTenths / 10.0f else null
+    val status = batteryIntent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
+    val chargingStr = when (status) {
+      BatteryManager.BATTERY_STATUS_CHARGING -> "CHARGING"
+      BatteryManager.BATTERY_STATUS_FULL -> "FULL"
+      BatteryManager.BATTERY_STATUS_DISCHARGING -> "DISCHARGING"
+      else -> "NOT_CHARGING"
+    }
+
+    val apBattery = app.connectionManager.aapSession.battery.value
+    val btState = app.connectionManager.transportDiagnostics.value.state.name
+    val availMode = app.coordinator.currentDualMode().name
+    val qPct = if (state.queueCapacity > 0) state.queueDepth * 100f / state.queueCapacity else 0f
+
+    return BatteryHealthSample(
+      utcMs = System.currentTimeMillis(),
+      monotonicNs = SystemClock.elapsedRealtimeNanos(),
+      phoneBatteryPercent = pct,
+      phoneBatteryTempC = tempC,
+      phoneChargingState = chargingStr,
+      airPodLeftBatteryPercent = apBattery?.leftPercent,
+      airPodRightBatteryPercent = apBattery?.rightPercent,
+      availableStorageBytes = state.availableStorageBytes,
+      queueUtilizationPercent = qPct,
+      bluetoothStatus = btState,
+      streamAvailability = availMode
+    )
+  }
+
+  private fun registerSystemReceivers() {
+    val receiver = object : BroadcastReceiver() {
+      override fun onReceive(context: Context?, intent: Intent?) {
+        when (intent?.action) {
+          Intent.ACTION_TIME_CHANGED, Intent.ACTION_TIMEZONE_CHANGED -> {
+            app.sessionRecorder.recordClockAnchor(ClockAnchorReason.CLOCK_CHANGE)
+          }
+          Intent.ACTION_SCREEN_OFF -> app.isScreenInteractive.value = false
+          Intent.ACTION_SCREEN_ON -> app.isScreenInteractive.value = true
+        }
+      }
+    }
+    val filter = IntentFilter().apply {
+      addAction(Intent.ACTION_TIME_CHANGED)
+      addAction(Intent.ACTION_TIMEZONE_CHANGED)
+      addAction(Intent.ACTION_SCREEN_OFF)
+      addAction(Intent.ACTION_SCREEN_ON)
+    }
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+      registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+    } else {
+      @Suppress("DEPRECATION")
+      registerReceiver(receiver, filter)
+    }
+    systemReceiver = receiver
+  }
+
+  private fun buildNotification(state: RecorderLiveState): Notification {
+    val openIntent = PendingIntent.getActivity(
+      this,
+      0,
+      Intent(this, MainActivity::class.java),
+      PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+    )
+    val stopIntent = PendingIntent.getService(
+      this,
+      1,
+      Intent(this, RecordingForegroundService::class.java).apply { action = ACTION_STOP },
+      PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+    )
+
+    val secs = state.durationMs / 1000L
+    val mm = secs / 60L
+    val ss = secs % 60L
+    val leftLabel = app.coordinator.leftStatus.value.label
+    val rightLabel = app.coordinator.rightStatus.value.label
+    val accelHz = app.coordinator.androidSensorSource.streamStats.value[android.hardware.Sensor.TYPE_ACCELEROMETER]?.actualHz ?: 0.0
+
+    val contentText = String.format(
+      java.util.Locale.US,
+      "%02d:%02d • Torso %.0fHz (%d) • L:%s R:%s",
+      mm, ss, accelHz, state.phoneSamplesWritten, leftLabel, rightLabel
+    )
+
+    return NotificationCompat.Builder(this, CHANNEL_ID)
+      .setSmallIcon(R.mipmap.ic_launcher)
+      .setContentTitle("Apex Ski Recording: ${state.sessionName.ifBlank { "Active" }}")
+      .setContentText(contentText)
+      .setOngoing(true)
+      .setOnlyAlertOnce(true)
+      .setContentIntent(openIntent)
+      .addAction(0, "Stop Recording", stopIntent)
+      .build()
+  }
+
+  private fun createNotificationChannel() {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+      val channel = NotificationChannel(
+        CHANNEL_ID,
+        "Apex Ski Telemetry Acquisition",
+        NotificationManager.IMPORTANCE_LOW
+      ).apply {
+        description = "Persistent status during continuous scientific IMU recording"
+      }
+      val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+      nm.createNotificationChannel(channel)
+    }
+  }
+
+  override fun onDestroy() {
+    monitorJob?.cancel()
+    systemReceiver?.let { runCatching { unregisterReceiver(it) } }
+    wakeLock?.let { if (it.isHeld) runCatching { it.release() } }
+    scope.cancel()
+    super.onDestroy()
+  }
+
+  override fun onBind(intent: Intent?): IBinder? = null
+}

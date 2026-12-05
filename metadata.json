@@ -1,0 +1,6 @@
+{
+  "name": "Apex Ski",
+  "description": "Scientific multi-IMU and barometric telemetry acquisition instrument for alpine skiing with AirPods 3 RemoteHID diagnostics and Pixel torso IMU logging.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

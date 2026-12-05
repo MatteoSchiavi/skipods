@@ -1,0 +1,1297 @@
+# APEX SKI — DUAL IMU LOGGER
+## Technical Specification v2.0
+
+### 1. Mission
+
+Sviluppare un'applicazione Android nativa per trasformare una coppia di Apple AirPods di terza generazione in un sistema di telemetria sportiva per lo sci alpino.
+
+L'obiettivo è montare rigidamente un auricolare su ciascuno scarpone mediante supporti stampati in 3D e registrare contemporaneamente i dati dei due sensori inerziali.
+
+L'applicazione deve acquisire, sincronizzare, visualizzare, registrare ed esportare i dati grezzi, consentendo successive analisi scientifiche e biomeccaniche della sciata.
+
+Priorità di sviluppo, in ordine:
+
+1. Stabilire una connessione Bluetooth proprietaria funzionante.
+2. Acquisire dati inerziali reali da almeno un auricolare.
+3. Verificare l'accesso indipendente a entrambi gli auricolari.
+4. Acquisire simultaneamente entrambi gli stream.
+5. Garantire registrazioni affidabili a schermo spento.
+6. Esportare dataset completi per il post-processing.
+7. Implementare visualizzazione e analisi preliminare.
+
+Non sacrificare la qualità dell'acquisizione per sviluppare funzionalità estetiche.
+
+Non utilizzare dati simulati per dichiarare la compatibilità hardware.
+
+---
+
+### 2. Target hardware
+
+**Smartphone**
+
+- Google Pixel 8.
+- Android 17 come target previsto; verificare la versione e la build effettivamente installate.
+- Bootloader bloccato.
+- Nessun root.
+- Bluetooth integrato.
+
+**Sensori**
+
+- Apple AirPods 3rd generation.
+- Modelli A2564/A2565.
+- Product ID 0x2013.
+- Auricolare sinistro associato allo scarpone sinistro.
+- Auricolare destro associato allo scarpone destro.
+- Una singola coppia di AirPods.
+
+**Dispositivi complementari**
+
+- Garmin Fenix 7 Pro.
+- GoPro Hero 10.
+- PC Windows utilizzabile anche con Linux tramite Live USB.
+
+Non richiedere dispositivi Apple, account Apple, connessione Internet o servizi cloud durante la registrazione.
+
+---
+
+### 3. Risultati dei test già eseguiti
+
+Le seguenti applicazioni sono state testate dall'utente sul telefono target.
+
+**GreenPods**
+
+- Riconoscimento AirPods 3: funzionante.
+- Batteria di entrambi gli auricolari: funzionante.
+- Ear detection: funzionante.
+- Invio dei comandi proprietari: segnalato come bloccato.
+- Head gestures: non supportato dall'applicazione sul modello rilevato.
+
+**LibrePods**
+
+- Schermata Head Tracking disponibile.
+- Grafico della velocità angolare vuoto.
+- Test delle gesture non funzionante.
+- Funzionalità avanzate apparentemente bloccate nella versione provata.
+
+**CAPod**
+
+- Nessuna funzionalità di head tracking individuata dall'utente.
+
+Questi risultati non dimostrano l'impossibilità assoluta di acquisire i dati su Android. Dimostrano soltanto che nessuna delle applicazioni provate ha prodotto uno stream IMU funzionante.
+
+Non ripetere ciecamente le implementazioni SensorDataWX delle AirPods Pro.
+
+---
+
+### 4. Repository e documentazione obbligatori
+
+Analizzare integralmente il codice rilevante dei seguenti repository prima di implementare l'applicazione.
+
+**MousePods**
+
+https://github.com/starman-tech/mousepods
+
+Fonte principale per il protocollo specifico delle AirPods 3.
+
+Documentazione:
+
+https://github.com/starman-tech/mousepods/blob/main/docs/REMOTEHID-PROTOCOL.md
+
+https://github.com/starman-tech/mousepods/blob/main/docs/AIRPODS3-SENSORS.md
+
+https://github.com/starman-tech/mousepods/blob/main/docs/DISCOVERIES.md
+
+Analizzare inoltre:
+
+- airpods_mouse_controller.py
+- captures/
+- tests/
+- Eventuali nuove implementazioni del trasporto.
+- Storico delle modifiche relative ai sensori e alla selezione dell'auricolare primario.
+
+**LibrePods**
+
+https://github.com/librepods-org/librepods
+
+Issue fondamentale:
+
+https://github.com/librepods-org/librepods/issues/900
+
+**GreenPods**
+
+https://github.com/andrewkomkov/GreenPods
+
+**Androidpods**
+
+https://github.com/TimStebner/Androidpods
+
+**CAPod**
+
+https://github.com/d4rken-org/capod
+
+**AOSP**
+
+https://android.googlesource.com/platform/packages/modules/Bluetooth/
+
+Analizzare in particolare:
+
+- BluetoothSocket.
+- BluetoothDevice.
+- BluetoothSocketManager.
+- L2CAP socket implementation.
+- BR/EDR configuration.
+- Negoziazione MTU.
+- Restrizioni sulle API non pubbliche.
+
+Verificare commit, licenze e aggiornamenti effettivamente disponibili. Documentare le versioni utilizzate.
+
+Non inventare metodi, costanti o funzionalità assenti dal codice sorgente.
+
+---
+
+### 5. Milestone M0 — Diagnostica del trasporto Bluetooth
+
+Prima di costruire l'applicazione completa, sviluppare un APK diagnostico minimale.
+
+Deve consentire:
+
+- Enumerazione dei dispositivi Bluetooth associati.
+- Identificazione delle AirPods 3.
+- Rilevamento delle funzionalità supportate.
+- Apertura del socket Bluetooth proprietario.
+- Handshake AAP/AACP.
+- Lettura delle risposte.
+- Misurazione MTU RX e TX.
+- Monitoraggio dei pacchetti binari.
+- Invio di RemoteHID HostConnect.
+- Enumerazione dei sensori disponibili.
+- Attivazione degli stream.
+- Esportazione della diagnostica.
+
+Registrare ogni eccezione e ogni passaggio del protocollo.
+
+Non passare alle milestone successive senza aver identificato il risultato di questo test sul telefono reale.
+
+---
+
+### 6. Bluetooth transport
+
+Le AirPods 3 utilizzano Bluetooth Classic BR/EDR e un canale proprietario AAP/AACP.
+
+Parametri di riferimento:
+
+- L2CAP PSM: 0x1001.
+- RemoteHID RTBuddy descriptor: 0x00000800.
+- Byte order: little endian.
+
+Utilizzare una connessione autenticata e cifrata compatibile con il dispositivo associato.
+
+Confrontare le implementazioni di GreenPods, Androidpods, CAPod e LibrePods.
+
+Non utilizzare RFCOMM o Bluetooth GATT come sostituti arbitrari del trasporto AACP.
+
+Prevedere un'interfaccia astratta BluetoothTransport che permetta di sostituire l'implementazione senza modificare decoder, recorder e analytics.
+
+### 6.1 MTU blocker
+
+MousePods documenta che una receive MTU di 672 byte impedisce l'annuncio dei sensori inerziali delle AirPods 3.
+
+Su Linux è stata dimostrata un'acquisizione funzionante con receive MTU pari a 2582 byte.
+
+L'applicazione deve:
+
+- Determinare la MTU effettivamente negoziata.
+- Verificare se Android consenta una dimensione sufficiente.
+- Utilizzare buffer compatibili con i pacchetti ricevuti.
+- Verificare quali servizi RemoteHID vengano realmente annunciati.
+- Distinguere una limitazione della MTU da problemi di autenticazione, accesso alle API o parsing.
+
+Aumentare un buffer Kotlin o Java non modifica automaticamente la MTU L2CAP.
+
+Se necessario, analizzare il codice AOSP corrispondente alla build del Pixel.
+
+È consentito sperimentare con ADB o Shizuku senza root, ma non assumere che consentano di modificare la MTU o accedere direttamente allo stack Bluetooth.
+
+Non sbloccare il bootloader.
+
+---
+
+### 7. Implementazione RemoteHID
+
+Le AirPods 3 non devono essere trattate come AirPods Pro recenti.
+
+Implementare RemoteHID seguendo il codice funzionante di MousePods.
+
+Sequenza:
+
+1. Connessione Bluetooth L2CAP.
+2. Handshake AAP.
+3. Inizializzazione delle funzionalità.
+4. RemoteHID HostConnect.
+5. Ricezione DeviceConnect.
+6. Parsing dei descrittori HID.
+7. Registrazione dei dispositivi virtuali.
+8. Invio SetReport.
+9. Ricezione InputReport.
+10. Arresto dello stream.
+
+Implementare:
+
+- Generation counter.
+- Side information.
+- Device ID.
+- DeviceConnect.
+- DeviceDisconnect.
+- DeviceConfirmConnect.
+- InputReport.
+- SetReport.
+- GetReport.
+- Response flags.
+- Status flags.
+- Timestamp.
+- Report interval.
+- Gestione di pacchetti contenenti più sottopacchetti.
+
+Validare sempre la lunghezza dei messaggi.
+
+Non utilizzare ID statici come unico criterio di identificazione dei sensori. Risolvere gli ID dai servizi annunciati e conservare i valori noti come riferimento.
+
+Utilizzare le catture reali di MousePods come test fixtures.
+
+---
+
+### 8. Milestone M1 — Single-earbud acquisition
+
+Dimostrare separatamente il funzionamento di entrambi gli auricolari.
+
+Test A:
+
+- Auricolare destro nella custodia.
+- Auricolare sinistro fuori dalla custodia.
+- Connessione RemoteHID.
+- Enumerazione dei servizi.
+- Attivazione devmotion6.
+- Acquisizione accelerometro e giroscopio.
+- Registrazione di almeno 60 secondi.
+
+Test B:
+
+Ripetere la procedura invertendo gli auricolari.
+
+Registrare:
+
+- Identità del sensore.
+- LocationID.
+- Serial number, anonimizzato.
+- Device ID.
+- Generation counter.
+- Auricolare primario.
+- Frequenza effettiva.
+- Disponibilità dei flussi.
+- Orientamento degli assi.
+
+Verificare che ogni flusso reagisca realmente ai movimenti del rispettivo auricolare.
+
+Non assumere che l'orientamento degli assi dei due sensori sia identico.
+
+---
+
+### 9. Milestone M2 — Dual-earbud acquisition
+
+Questa è la principale funzionalità sperimentale del progetto.
+
+MousePods ha dimostrato che la sorgente del movimento può passare da un auricolare all'altro quando cambia l'auricolare primario. Non è stato dimostrato pubblicamente che una singola coppia di AirPods 3 possa fornire entrambi i flussi simultaneamente.
+
+L'obiettivo è investigare questa possibilità senza presupporre che sia supportata.
+
+### 9.1 Identificazione indipendente
+
+Analizzare:
+
+- Bluetooth device identity.
+- RemoteHID LocationID.
+- Serial number dei sensori.
+- Side information del protocollo.
+- Primary earbud notifications.
+- Generation counter.
+- Eventuali servizi specifici per lato.
+
+La documentazione MousePods associa LocationID 1 al destro e LocationID 2 al sinistro. Verificare tale associazione sul dispositivo reale.
+
+La notifica AAP del ruolo primario utilizza una convenzione distinta: non confondere automaticamente i due campi.
+
+### 9.2 Strategie sperimentali
+
+Strategia A — Multiplexing sullo stesso canale.
+
+Verificare se una singola connessione AACP possa annunciare e indirizzare servizi inerziali appartenenti a entrambi gli auricolari.
+
+Analizzare i flag di lato e i descrittori RemoteHID per comprendere se permettano l'indirizzamento indipendente.
+
+Strategia B — Stream paralleli.
+
+Verificare se i servizi raw accel e gyro possano essere attivati separatamente per ciascun lato.
+
+È possibile che il firmware limiti il flusso fused al solo auricolare primario. Non assumere che questo implichi necessariamente lo stesso limite per tutti i servizi raw.
+
+Strategia C — Connessioni indipendenti.
+
+Investigate se i due auricolari risultino individualmente indirizzabili dal dispositivo host e se supportino connessioni simultanee.
+
+Non assumere che due indirizzi Bluetooth rilevati equivalgano a due endpoint associabili.
+
+Non effettuare modifiche permanenti al firmware o alla configurazione della coppia.
+
+Strategia D — Linux reference.
+
+Se Android non permette di verificare le strategie precedenti, sviluppare un test equivalente su Linux usando MousePods.
+
+Distinguere chiaramente:
+
+- Limitazioni dello stack Android.
+- Limitazioni del trasporto Bluetooth.
+- Limitazioni del firmware AirPods.
+- Funzionalità non ancora decifrate.
+
+### 9.3 Test di indipendenza dei sensori
+
+Per dichiarare funzionante la modalità dual:
+
+1. Posizionare entrambi gli auricolari immobili su un tavolo.
+2. Muovere soltanto l'auricolare sinistro per 15 secondi.
+3. Lasciare entrambi immobili.
+4. Muovere soltanto l'auricolare destro per 15 secondi.
+5. Muovere entrambi con frequenze e direzioni differenti.
+6. Invertire le posizioni fisiche.
+7. Ripetere il test.
+
+Verificare:
+
+- Due stream identificabili.
+- Risposta corretta del sensore effettivamente mosso.
+- Assenza di duplicazione dello stesso stream.
+- Sovrapposizione temporale delle acquisizioni.
+- Frequenza effettiva per ogni sensore.
+- Assenza di alternanza mascherata come simultaneità.
+
+Non considerare due flussi duplicati come due sensori indipendenti.
+
+### 9.4 Fallback
+
+Se il dual-earbud simultaneo non è supportato:
+
+- Mantenere pienamente funzionante la modalità single-earbud.
+- Documentare il blocker con evidenze.
+- Consentire registrazioni separate con ciascun lato.
+- Non presentare lo switching del primario come acquisizione dual simultanea.
+
+La modalità single-earbud deve rimanere utilizzabile per analizzare curve in entrambe le direzioni.
+
+---
+
+### 10. Stream inerziali
+
+Implementare, quando effettivamente disponibili, i seguenti stream per ciascun auricolare.
+
+**Fused motion — devmotion6**
+
+- Orientation quaternion.
+- Rotation rate XYZ.
+- User acceleration XYZ.
+- Gravity vector XYZ.
+- Sensor timestamp.
+- Sample counter.
+- Motion state.
+- Motion energy.
+- Original report.
+
+**Raw accelerometer**
+
+- Raw XYZ.
+- XYZ convertiti in unità fisiche.
+- Timestamp.
+- Status flags.
+- Original report.
+
+**Raw gyroscope**
+
+- Raw XYZ.
+- Angular velocity XYZ.
+- Timestamp.
+- Status flags.
+- Original report.
+
+Conservare sempre i dati binari originali.
+
+Le conversioni in unità fisiche devono derivare dalla documentazione verificata o dalle catture sperimentali.
+
+Implementare le modalità:
+
+- Single fused.
+- Single raw.
+- Single combined.
+- Dual fused, sperimentale.
+- Dual raw, sperimentale.
+- Dual combined, sperimentale.
+
+Mostrare come non disponibile qualsiasi modalità non realmente supportata.
+
+---
+
+### 11. Sampling rate
+
+Frequenze richieste selezionabili per ciascun sensore:
+
+- 25 Hz.
+- 50 Hz.
+- 100 Hz.
+- 200 Hz, sperimentale.
+
+Default test: 50 Hz.
+
+Target sulla neve: 100 Hz per auricolare.
+
+La frequenza richiesta non deve essere confusa con quella effettiva.
+
+Misurare separatamente per ogni stream:
+
+- Campioni al secondo.
+- Intervallo medio.
+- Intervallo mediano.
+- P95 e P99 del jitter.
+- Campioni mancanti, se determinabili.
+- Campioni duplicati.
+- Data gaps.
+- Longest data gap.
+- Packet errors.
+- Uptime.
+
+Calcolare il consumo di memoria e spazio su disco.
+
+Non applicare downsampling ai dati salvati senza una scelta esplicita dell'utente.
+
+---
+
+### 12. Signal decoding
+
+Implementare decoder indipendenti dall'interfaccia grafica.
+
+Verificare utilizzando i dataset upstream:
+
+- Layout del blocco di movimento fused.
+- Quaternioni.
+- Scala dei giroscopi.
+- Scala accelerazione e gravità.
+- Segno degli interi.
+- Byte order.
+- Timestamp.
+- Sample counters.
+- Side flags.
+- Coordinate conventions.
+
+MousePods documenta un blocco fused di 58 byte e conversioni sperimentali delle grandezze inerziali.
+
+Non reinterpretare arbitrariamente i campi sconosciuti.
+
+Conservare:
+
+- Valore originale.
+- Valore convertito.
+- Unità.
+- Versione del decoder.
+- Flag di validità.
+
+Implementare continuità del segno del quaternion per la visualizzazione, senza alterare la rappresentazione originale.
+
+I decoder devono poter essere testati offline.
+
+---
+
+### 13. Timestamp e dual-sensor synchronization
+
+La sincronizzazione è fondamentale per confrontare i due scarponi.
+
+Ogni campione deve includere:
+
+- Session ID.
+- Sensor ID.
+- Earbud side.
+- Connection segment ID.
+- Device timestamp originale.
+- Device timestamp convertito, se verificabile.
+- Host monotonic timestamp tramite elapsedRealtimeNanos().
+- Host UTC timestamp.
+- Sample counter.
+- Packet index.
+
+I clock dei due auricolari non devono essere assunti identici.
+
+Implementare una trasformazione temporale per ogni sorgente:
+
+t_host = a × t_sensor + b
+
+Dove:
+
+- a rappresenta la stima del clock drift.
+- b rappresenta l'offset temporale.
+
+Stimare separatamente offset, drift, jitter e incertezza della sincronizzazione.
+
+Gestire:
+
+- Clock rollover.
+- Reset.
+- Riconnessioni.
+- Pacchetti fuori ordine.
+- Duplicati.
+- Cambio dell'auricolare primario.
+
+Target sperimentale:
+
+- Errore di sincronizzazione idealmente inferiore a 10 ms.
+- Preferibilmente inferiore a 5 ms, se verificabile.
+
+Validare mediante movimento comune o shock meccanico controllato applicato a entrambi i sensori montati sulla stessa struttura rigida.
+
+Non dichiarare una precisione temporale non misurata.
+
+Non interpolare gli stream originali durante l'acquisizione.
+
+---
+
+### 14. GPS e sensori del telefono
+
+Registrare il GNSS del Pixel contemporaneamente alle IMU.
+
+Dati richiesti:
+
+- Latitude.
+- Longitude.
+- Altitude.
+- Speed.
+- Bearing.
+- Horizontal accuracy.
+- Vertical accuracy.
+- Speed accuracy.
+- Bearing accuracy.
+- UTC timestamp.
+- Monotonic timestamp.
+
+Frequenza target: 1 Hz o superiore, compatibilmente con le prestazioni effettive del dispositivo.
+
+Acquisire opzionalmente:
+
+- Pressione atmosferica.
+- Accelerometro del telefono.
+- Giroscopio del telefono.
+
+I sensori del telefono devono essere chiaramente separati dalle AirPods.
+
+Non utilizzare l'IMU del telefono come sostituto non dichiarato di un auricolare.
+
+Non richiedere Internet.
+
+---
+
+### 15. Calibration Engine
+
+Ogni auricolare deve essere calibrato indipendentemente.
+
+Sistema di riferimento dello scarpone:
+
+- X: verso la punta dello sci.
+- Y: verso sinistra.
+- Z: verso l'alto.
+
+Sistema destrorso.
+
+Definire:
+
+- Sensor-to-boot rotation matrix.
+- Sensor-to-boot quaternion.
+- Gyroscope bias.
+- Calibration quality.
+- Calibration timestamp.
+
+Procedura:
+
+1. Fissare rigidamente gli auricolari ai supporti.
+2. Posizionare gli scarponi su una superficie orizzontale.
+3. Registrare almeno 10 secondi di immobilità.
+4. Eseguire rotazioni guidate lungo gli assi conosciuti.
+5. Stimare le trasformazioni geometriche.
+6. Verificare la coerenza degli assi.
+7. Salvare due profili indipendenti.
+8. Verificare entrambi i sensori su movimenti comuni.
+
+Una misura statica della gravità non consente di determinare completamente l'orientamento tridimensionale.
+
+Non applicare una calibrazione speculare approssimativa senza validazione.
+
+Prevedere un profilo per ogni configurazione di montaggio.
+
+La calibrazione deve essere applicata alle grandezze derivate, non ai raw data.
+
+---
+
+### 16. Foreground recording service
+
+La registrazione deve funzionare:
+
+- A schermo spento.
+- Con telefono bloccato.
+- In background.
+- Senza Internet.
+- Con l'interfaccia grafica chiusa.
+
+Utilizzare Android Foreground Service con i service type e i permessi appropriati per connectedDevice e location, quando necessaria.
+
+Prevedere:
+
+- Notifica persistente.
+- Wake lock limitato alla durata della registrazione.
+- Gestione del lifecycle.
+- Gestione Doze.
+- Gestione battery optimization.
+- Arresto esplicito da notifica.
+- Ripristino della sessione interrotta.
+
+La notifica deve mostrare:
+
+- Durata.
+- Stato connessione.
+- Stato IMU L.
+- Stato IMU R.
+- Frequenza effettiva.
+- Campioni acquisiti.
+- Stato GPS.
+
+Non interrompere la registrazione alla distruzione dell'Activity.
+
+---
+
+### 17. Robustezza
+
+Implementare:
+
+- Riconnessione automatica con backoff.
+- Riattivazione RemoteHID dopo riconnessione.
+- Rilevamento del cambio di auricolare primario.
+- Rilevamento di stream bloccati.
+- Watchdog.
+- Timeout.
+- Gestione errori Bluetooth.
+- Scrittura incrementale.
+- Flush periodico.
+- Recupero dopo crash.
+- Controllo dello spazio disponibile.
+- Monitoraggio batteria.
+- Rilevamento della perdita di un sensore.
+
+Se uno dei due sensori si disconnette, continuare a registrare quello disponibile e il GPS.
+
+Quando possibile, riconnettere il sensore mancante senza interrompere la sessione.
+
+Registrare ogni interruzione come evento.
+
+Non riempire i periodi senza dati con zeri, duplicati o valori inventati.
+
+Se il sistema cambia automaticamente auricolare primario, iniziare un nuovo segmento e aggiornare l'identità della sorgente.
+
+---
+
+### 18. Data export
+
+Ogni sessione deve essere esportabile come archivio ZIP.
+
+Struttura:
+
+    session_UUID/
+        metadata.json
+        calibration_left.json
+        calibration_right.json
+        imu_left_fused.csv
+        imu_right_fused.csv
+        imu_left_accelerometer.csv
+        imu_right_accelerometer.csv
+        imu_left_gyroscope.csv
+        imu_right_gyroscope.csv
+        gps.csv
+        barometer.csv
+        phone_imu.csv
+        synchronization.json
+        events.jsonl
+        quality_report.json
+        raw_packets.bin
+        protocol_log.txt
+        README.txt
+
+Includere soltanto i file relativi agli stream disponibili.
+
+Documentare esplicitamente eventuali stream mancanti.
+
+### 18.1 Schema CSV fused
+
+    session_id
+    sensor_id
+    earbud_side
+    segment_id
+    sample_index
+    sensor_timestamp_raw
+    sensor_timestamp_ns
+    host_monotonic_ns
+    host_utc_ms
+    q_w
+    q_x
+    q_y
+    q_z
+    gyro_x_dps
+    gyro_y_dps
+    gyro_z_dps
+    user_accel_x_g
+    user_accel_y_g
+    user_accel_z_g
+    gravity_x_g
+    gravity_y_g
+    gravity_z_g
+    sample_counter
+    motion_state
+    motion_energy
+    quality_flags
+    raw_packet_index
+
+I campi non disponibili devono essere null o vuoti.
+
+Usare UTF-8, separatore virgola e punto decimale.
+
+I file devono essere importabili in Python, NumPy, pandas, MATLAB ed Excel.
+
+### 18.2 Raw packet capture
+
+Registrare i pacchetti AAP trasmessi e ricevuti.
+
+Formato binario versionato comprendente:
+
+- Record length.
+- Monotonic timestamp.
+- Direction RX/TX.
+- Connection segment.
+- Transport ID.
+- Packet index.
+- Payload length.
+- Payload originale.
+
+Fornire una descrizione formale del formato e un decoder Python.
+
+La cattura raw è obbligatoria durante lo sviluppo perché permetterà di migliorare i decoder senza ripetere le sessioni sulla neve.
+
+### 18.3 Metadata
+
+Includere:
+
+- Schema version.
+- App version.
+- Session ID.
+- Phone model.
+- Android build.
+- AirPods model.
+- Firmware, se disponibile.
+- Sensor identities.
+- Earbud-to-boot mapping.
+- Requested sampling rate.
+- Actual sampling rate.
+- RX/TX MTU.
+- Recording duration.
+- Stream availability.
+- Units.
+- Coordinate system.
+- Calibration.
+- Synchronization quality.
+- Data completeness.
+- Decoder version.
+
+Evitare identificativi personali e indirizzi Bluetooth non necessari.
+
+---
+
+### 19. User interface
+
+Utilizzare Kotlin, Jetpack Compose e Material 3.
+
+Design minimale, tecnico, scuro.
+
+### Screen A — Device Manager
+
+- Dispositivi associati.
+- AirPods model.
+- Firmware.
+- Batteria sinistra e destra.
+- Stato del trasporto.
+- Stato AAP.
+- RX/TX MTU.
+- Auricolare primario.
+- Servizi RemoteHID disponibili.
+- Connect / Disconnect.
+- Run compatibility test.
+
+### Screen B — Dual IMU Monitor
+
+Due pannelli indipendenti:
+
+LEFT BOOT e RIGHT BOOT.
+
+Per ciascuno:
+
+- Connection status.
+- Sensor status.
+- Actual Hz.
+- Samples received.
+- Acceleration XYZ.
+- Angular velocity XYZ.
+- Quaternion.
+- Roll, pitch e yaw indicativi.
+- Packet loss.
+- Jitter.
+- Data gaps.
+- Battery.
+
+Mostrare chiaramente se il dispositivo è:
+
+- Disconnected.
+- Connected without IMU.
+- Single-stream active.
+- Dual-stream verified.
+- Stream unavailable.
+
+Non visualizzare valori simulati quando è selezionata la modalità hardware.
+
+### Screen C — Recorder
+
+- Start / Stop.
+- Session name.
+- Single / Dual mode.
+- Fused / Raw mode.
+- Sampling rate.
+- GPS toggle.
+- Recording duration.
+- Data quality.
+- Storage consumption.
+
+### Screen D — Live Telemetry
+
+Grafici per:
+
+- Accelerometer XYZ.
+- Gyroscope XYZ.
+- Orientation.
+- Left/right orientation comparison.
+- Sensor synchronization.
+- Data gaps.
+
+Limitare la frequenza di rendering affinché non interferisca con l'acquisizione.
+
+### Screen E — Calibration
+
+- Selezione auricolare.
+- Calibrazione statica.
+- Rotazioni guidate.
+- Validazione assi.
+- Salvataggio profilo.
+- Test sincronizzazione.
+
+### Screen F — Sessions
+
+- Elenco sessioni.
+- Durata.
+- Numero campioni.
+- Completezza dei dati.
+- Frequenza effettiva.
+- Export ZIP.
+- Share.
+- Delete.
+
+### Screen G — Diagnostics
+
+- AAP state.
+- RemoteHID catalog.
+- Raw packet monitor.
+- Negotiated MTU.
+- Decoder errors.
+- Reconnection history.
+- Sensor identity changes.
+- Export diagnostic bundle.
+
+---
+
+### 20. Software architecture
+
+Separare almeno i seguenti componenti:
+
+    bluetooth/
+        BluetoothTransport
+        ClassicL2capTransport
+        AirPodsConnectionManager
+
+    protocol/
+        AapSession
+        RemoteHidEncoder
+        RemoteHidDecoder
+        RemoteHidDeviceRegistry
+        EarbudIdentityResolver
+
+    sensors/
+        SensorSource
+        AirPodsRemoteHidSource
+        ReplaySensorSource
+        ExternalLinuxSensorSource
+        FusedMotionDecoder
+        AccelerometerDecoder
+        GyroscopeDecoder
+        SensorSample
+        DualSensorCoordinator
+
+    synchronization/
+        SensorClock
+        TimestampMapper
+        ClockDriftEstimator
+        SynchronizationMonitor
+
+    recording/
+        RecordingForegroundService
+        SessionRecorder
+        BinaryPacketWriter
+        CsvWriter
+        QualityMonitor
+
+    calibration/
+        CalibrationEngine
+        CoordinateTransformation
+
+    location/
+        GnssRecorder
+        BarometerRecorder
+
+    storage/
+        SessionRepository
+        ExportManager
+
+    analytics/
+        PreliminaryMotionAnalysis
+        TurnDetectionPrototype
+
+    ui/
+        DeviceScreen
+        DualImuScreen
+        RecorderScreen
+        TelemetryScreen
+        CalibrationScreen
+        SessionsScreen
+        DiagnosticsScreen
+
+    tests/
+        ProtocolTests
+        DecoderTests
+        DualSensorTests
+        SynchronizationTests
+        RecorderTests
+        RecoveryTests
+
+Utilizzare:
+
+- Kotlin coroutines.
+- Dispatcher I/O dedicati.
+- Bounded queues.
+- StateFlow.
+- Gestione esplicita della backpressure.
+- Scrittura incrementale bufferizzata.
+
+Separare rigorosamente acquisizione, visualizzazione e analisi.
+
+---
+
+### 21. Test suite
+
+**Unit tests**
+
+- Packet encoding.
+- Packet decoding.
+- Multiple sub-packets.
+- Invalid lengths.
+- Truncated packets.
+- Endianness.
+- Quaternion conversion.
+- Unit conversion.
+- Timestamp rollover.
+- Counter rollover.
+- DeviceConnect.
+- Re-announced devices.
+- Side identification.
+- Sensor-to-boot transforms.
+- Clock drift estimation.
+- CSV correctness.
+- Raw packet export.
+- Session recovery.
+
+**Replay tests**
+
+Utilizzare le catture reali di MousePods.
+
+Aggiungere dataset sintetici per verificare il coordinamento di due stream e la sincronizzazione, chiaramente identificati come sintetici.
+
+**Hardware tests**
+
+H01: riconoscimento AirPods 3.
+
+H02: apertura AACP.
+
+H03: lettura MTU.
+
+H04: RemoteHID HostConnect.
+
+H05: enumerazione dei sensori.
+
+H06: acquisizione auricolare sinistro.
+
+H07: acquisizione auricolare destro.
+
+H08: acquisizione simultanea.
+
+H09: test di indipendenza dei due sensori.
+
+H10: test di sincronizzazione su struttura rigida comune.
+
+H11: acquisizione fuori dall'orecchio.
+
+H12: immobilità per 60 secondi seguita da movimento.
+
+H13: registrazione a schermo spento per 30 minuti.
+
+H14: disconnessione di un sensore.
+
+H15: riconnessione.
+
+H16: cambio dell'auricolare primario.
+
+H17: registrazione continua per 60 minuti.
+
+H18: esportazione ZIP.
+
+H19: validazione automatica dei dataset.
+
+H20: telefono in tasca e sensori fissati agli scarponi.
+
+H21: verifica autonomia.
+
+H22: test controllato sulla neve.
+
+Non dichiarare superati test hardware non eseguiti.
+
+---
+
+### 22. Acceptance criteria
+
+**Minimum viable recorder**
+
+- Connessione senza root.
+- Acquisizione reale da almeno un auricolare.
+- Frequenza effettiva di almeno 25 Hz.
+- Export CSV e raw funzionante.
+- Identificazione corretta del sensore.
+- Registrazione a schermo spento per almeno 30 minuti.
+- Rilevamento esplicito delle lacune.
+
+**Dual IMU recorder**
+
+- Due sorgenti fisicamente indipendenti.
+- Acquisizione realmente simultanea.
+- Identificazione corretta di sinistra e destra.
+- Frequenza target 50–100 Hz per sensore.
+- Sincronizzazione misurata.
+- Calibrazione indipendente.
+- Dataset separati.
+- Gestione della perdita di uno dei sensori.
+
+**Ski-ready recorder**
+
+- Registrazione continua di almeno 60 minuti, compatibilmente con l'autonomia reale.
+- Perdita di campioni idealmente inferiore all'1% in un test controllato.
+- Funzionamento offline.
+- Recupero dopo disconnessione.
+- Recupero dati dopo crash.
+- GPS sincronizzato.
+- Esportazione completa.
+- Nessuna dipendenza da dispositivi Apple.
+
+I valori indicati sono target ingegneristici, non prestazioni garantite.
+
+---
+
+### 23. Preliminary ski analytics
+
+Implementare soltanto dopo aver validato l'acquisizione.
+
+Metriche iniziali:
+
+- Boot roll.
+- Boot pitch.
+- Angular velocity.
+- Lateral acceleration.
+- Longitudinal acceleration.
+- Jerk.
+- Turn duration.
+- Transition duration.
+- Turn frequency.
+- Peak inclination.
+- Turn consistency.
+
+Metriche dual:
+
+- Left/right inclination difference.
+- Edge-change timing difference.
+- Roll rate difference.
+- Relative boot orientation.
+- Inside/outside ski coordination.
+- Bilateral movement symmetry.
+- Vibration comparison.
+- Transition synchronization.
+
+Distinguere la piega verso destra e verso sinistra dalla distinzione tra scarpone destro e sinistro.
+
+Lo sci interno e quello esterno cambiano a ogni curva.
+
+Non dedurre automaticamente che maggiore inclinazione equivalga a migliore tecnica.
+
+L'angolo dello scarpone rispetto alla gravità non coincide necessariamente con l'angolo dello spigolo rispetto alla superficie della neve.
+
+Non stimare direttamente:
+
+- Pressione plantare.
+- Distribuzione del peso.
+- Forza esercitata sul singolo sci.
+- Posizione del bacino.
+- Angolazione delle ginocchia.
+
+Queste grandezze richiedono ulteriori sensori, modelli o dati sperimentali.
+
+---
+
+### 24. Future analytics architecture
+
+Il recorder deve poter essere integrato successivamente con un backend Python chiamato Apex Ski Analysis Engine.
+
+Funzionalità future:
+
+- Sensor fusion.
+- Quaternion processing.
+- Automatic turn segmentation.
+- Turn phase recognition.
+- Normalized turn profiles.
+- Skiing style classification.
+- Carving indicators.
+- Estimated turn radius.
+- Technical consistency.
+- Left/right turn symmetry.
+- Fatigue-related changes.
+- Session comparisons.
+- Garmin FIT synchronization.
+- GoPro video synchronization.
+- Machine learning.
+- Pose estimation.
+- Apex Health integration.
+
+Prevedere una pipeline riproducibile, versionata e indipendente dall'app Android.
+
+Non implementare obbligatoriamente il machine learning nella prima versione.
+
+---
+
+### 25. Alternative transports
+
+Definire SensorSource come interfaccia indipendente dal trasporto.
+
+Se Android non supporta il RemoteHID necessario, prevedere:
+
+**Linux desktop source**
+
+MousePods eseguito su Linux, con esportazione CSV e raw.
+
+**Portable Linux source**
+
+Raspberry Pi Zero 2 W alimentato da batteria, con acquisizione locale e sincronizzazione successiva tramite Wi-Fi.
+
+**Future BLE IMU source**
+
+Due moduli IMU Bluetooth Low Energy indipendenti.
+
+Il recorder e il formato dati devono rimanere compatibili con tutte le sorgenti.
+
+Non modificare il firmware delle AirPods.
+
+Non richiedere root o bootloader unlocking.
+
+---
+
+### 26. Deliverables
+
+Consegnare:
+
+- Repository Android completo.
+- Gradle project compilabile.
+- APK debug installabile.
+- APK diagnostico minimale.
+- README.
+- Documentazione del trasporto.
+- Report sulla compatibilità Android.
+- Report sulla fattibilità dual-earbud.
+- Test suite.
+- Raw packet decoder Python.
+- Dataset validator Python.
+- Dataset di esempio.
+- Schema dei file.
+- Report dei test realmente eseguiti.
+- Elenco dei blocker.
+- Istruzioni per riprodurre ogni test.
+
+Utilizzare Git per mantenere separate le milestone.
+
+---
+
+### 27. Execution instructions
+
+Non limitarti a generare una descrizione dell'applicazione.
+
+Analizza i repository, implementa, compila ed esegui il codice quando gli strumenti disponibili lo consentono.
+
+Verifica la connessione del Pixel tramite ADB, se disponibile e autorizzata.
+
+Procedi in questo ordine:
+
+M0 — Bluetooth transport diagnostic.
+
+M1 — Single-earbud IMU acquisition.
+
+M2 — Dual-earbud feasibility and acquisition.
+
+M3 — Timestamp synchronization.
+
+M4 — Robust background recording.
+
+M5 — Raw and CSV export.
+
+M6 — GPS and calibration.
+
+M7 — Complete Android UI.
+
+M8 — Preliminary ski analytics.
+
+M9 — Controlled field testing.
+
+Se una milestone hardware fallisce, identifica precisamente il blocker prima di proseguire.
+
+Non costruire un'interfaccia apparentemente funzionante utilizzando telemetria simulata.
+
+Non presumere che due stream indipendenti siano disponibili semplicemente perché entrambi gli auricolari possiedono sensori.
+
+La priorità assoluta è ottenere dati reali, identificabili, sincronizzati e scientificamente utilizzabili.
+
+Il risultato ideale è un sistema dual IMU per analizzare entrambi gli scarponi. Il risultato minimo accettabile è un registratore affidabile di una singola AirPod, utilizzabile per il post-processing.

@@ -1,0 +1,270 @@
+package com.example.storage
+
+import android.content.Context
+import android.content.Intent
+import android.hardware.Sensor
+import android.net.Uri
+import androidx.core.content.FileProvider
+import com.example.protocol.EarbudSide
+import com.example.recording.AirPodsSampleBinaryWriter
+import com.example.recording.AndroidSensorBinaryWriter
+import com.example.sensors.AndroidSensorDescriptor
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
+import java.io.BufferedWriter
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.io.FileWriter
+import java.security.MessageDigest
+import java.util.Locale
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
+
+/**
+ * Performs post-recording CSV conversion, SHA-256 manifest generation, and ZIP packaging.
+ * Never invoked during active recording so CPU/IO overhead stays minimal while skiing.
+ */
+class ExportManager(
+  private val filesDir: File,
+  private val packageName: String = "com.aistudio.apexski.kxzqmv",
+  private val context: Context? = null
+) {
+
+  constructor(context: Context) : this(context.filesDir, context.packageName, context)
+
+  suspend fun exportSessionToCsvAndZip(sessionDir: File): Result<File> = withContext(Dispatchers.IO) {
+    runCatching {
+      if (!sessionDir.exists()) error("Session directory does not exist: ${sessionDir.absolutePath}")
+
+      // 1. Convert android_sensor_events.bin -> individual phone_*.csv files (only when samples exist)
+      val androidBin = File(sessionDir, "android_sensor_events.bin")
+      if (androidBin.exists() && androidBin.length() > 8L) {
+        convertAndroidSensorsToCsv(sessionDir, androidBin)
+      }
+
+      // 2. Convert airpods_samples.bin -> imu_left_fused.csv, imu_right_fused.csv, imu_left_raw.csv, imu_right_raw.csv (only if data exists)
+      val airPodsBin = File(sessionDir, "airpods_samples.bin")
+      if (airPodsBin.exists() && airPodsBin.length() > 8L) {
+        convertAirPodsToCsv(sessionDir, airPodsBin)
+      }
+
+      // 3. Ensure README.txt exists
+      writeReadme(sessionDir)
+
+      // 4. Generate SHA-256 manifest.json for every file in the session directory
+      writeManifest(sessionDir)
+
+      // 5. Package into ZIP archive under files/exports/
+      val exportsDir = File(filesDir, "exports").apply { mkdirs() }
+      val zipFile = File(exportsDir, "${sessionDir.name}.zip")
+      ZipOutputStream(BufferedOutputStream(FileOutputStream(zipFile), 64 * 1024)).use { zos ->
+        val files = sessionDir.listFiles()?.sortedBy { it.name }.orEmpty()
+        val buf = ByteArray(32 * 1024)
+        for (f in files) {
+          if (!f.isFile || f.name == "active_session.lock") continue
+          zos.putNextEntry(ZipEntry("${sessionDir.name}/${f.name}"))
+          BufferedInputStream(FileInputStream(f), 32 * 1024).use { fis ->
+            while (true) {
+              val read = fis.read(buf)
+              if (read <= 0) break
+              zos.write(buf, 0, read)
+            }
+          }
+          zos.closeEntry()
+        }
+      }
+      zipFile
+    }
+  }
+
+  private fun convertAndroidSensorsToCsv(sessionDir: File, binFile: File) {
+    val writers = mutableMapOf<Int, BufferedWriter>()
+    val sampleCounters = mutableMapOf<Int, Long>()
+    try {
+      AndroidSensorBinaryWriter.readAll(binFile) { sample ->
+        val fileName = AndroidSensorDescriptor.csvFileNameForType(sample.sensorType) ?: return@readAll
+        val writer = writers.getOrPut(sample.sensorType) {
+          val w = BufferedWriter(FileWriter(File(sessionDir, fileName), false), 32 * 1024)
+          w.write(androidHeaderForType(sample.sensorType, sample.values.size))
+          w.newLine()
+          w
+        }
+        val idx = (sampleCounters[sample.sensorType] ?: 0L) + 1L
+        sampleCounters[sample.sensorType] = idx
+        val sb = StringBuilder(128)
+        sb.append(idx).append(',')
+          .append(sample.eventTimestampNs).append(',')
+          .append(sample.arrivalElapsedNs).append(',')
+          .append(sample.accuracy)
+        for (v in sample.values) {
+          sb.append(',').append(String.format(Locale.US, "%.7g", v))
+        }
+        writer.write(sb.toString())
+        writer.newLine()
+      }
+    } finally {
+      writers.values.forEach { runCatching { it.flush(); it.close() } }
+    }
+  }
+
+  private fun androidHeaderForType(type: Int, valueCount: Int): String {
+    val valueCols = when (type) {
+      Sensor.TYPE_PRESSURE -> listOf("pressure_hpa")
+      Sensor.TYPE_ACCELEROMETER_UNCALIBRATED -> listOf("x_uncal_mps2", "y_uncal_mps2", "z_uncal_mps2", "bias_x", "bias_y", "bias_z")
+      Sensor.TYPE_GYROSCOPE_UNCALIBRATED -> listOf("x_uncal_rads", "y_uncal_rads", "z_uncal_rads", "drift_x", "drift_y", "drift_z")
+      Sensor.TYPE_MAGNETIC_FIELD_UNCALIBRATED -> listOf("x_uncal_ut", "y_uncal_ut", "z_uncal_ut", "bias_x", "bias_y", "bias_z")
+      Sensor.TYPE_ROTATION_VECTOR -> listOf("qx", "qy", "qz", "qw", "estimated_heading_accuracy_rad")
+      Sensor.TYPE_GAME_ROTATION_VECTOR -> listOf("qx", "qy", "qz", "qw")
+      else -> listOf("x", "y", "z")
+    }
+    val actualCols = if (valueCols.size >= valueCount) {
+      valueCols.take(valueCount)
+    } else {
+      valueCols + (valueCols.size until valueCount).map { "v$it" }
+    }
+    return (listOf("sample_index", "sensor_event_timestamp_ns", "host_arrival_elapsed_ns", "accuracy") + actualCols)
+      .joinToString(",")
+  }
+
+  private fun convertAirPodsToCsv(sessionDir: File, binFile: File) {
+    val writers = mutableMapOf<String, BufferedWriter>()
+    try {
+      AirPodsSampleBinaryWriter.readAll(
+        file = binFile,
+        onFused = { s ->
+          val fileName = if (s.earbudSide == EarbudSide.LEFT) "imu_left_fused.csv" else "imu_right_fused.csv"
+          val w = writers.getOrPut(fileName) {
+            BufferedWriter(FileWriter(File(sessionDir, fileName), false), 32 * 1024).apply {
+              write(
+                "session_id,sensor_id,earbud_side,segment_id,sample_index,sensor_timestamp_raw," +
+                  "sensor_timestamp_ns,host_monotonic_ns,host_utc_ms,q_w,q_x,q_y,q_z," +
+                  "gyro_x_dps,gyro_y_dps,gyro_z_dps,user_accel_x_g,user_accel_y_g,user_accel_z_g," +
+                  "gravity_x_g,gravity_y_g,gravity_z_g,sample_counter,motion_state,motion_energy," +
+                  "quality_flags,raw_packet_index"
+              )
+              newLine()
+            }
+          }
+          w.write(
+            listOf(
+              s.sessionId, s.sensorId, s.earbudSide.label, s.segmentId, s.sampleIndex,
+              s.sensorTimestampRaw?.toString() ?: "",
+              s.sensorTimestampNs?.toString() ?: "",
+              s.hostMonotonicNs, s.hostUtcMs,
+              s.qw, s.qx, s.qy, s.qz,
+              s.gyroXDps, s.gyroYDps, s.gyroZDps,
+              s.userAccelXG, s.userAccelYG, s.userAccelZG,
+              s.gravityXG, s.gravityYG, s.gravityZG,
+              s.sampleCounter?.toString() ?: "",
+              s.motionState?.toString() ?: "",
+              s.motionEnergy?.toString() ?: "",
+              s.qualityFlags, s.rawPacketIndex
+            ).joinToString(",")
+          )
+          w.newLine()
+        },
+        onRaw = { r ->
+          val fileName = if (r.earbudSide == EarbudSide.LEFT) "imu_left_raw.csv" else "imu_right_raw.csv"
+          val w = writers.getOrPut(fileName) {
+            BufferedWriter(FileWriter(File(sessionDir, fileName), false), 32 * 1024).apply {
+              write(
+                "session_id,sensor_id,stream_kind,earbud_side,segment_id,sample_index," +
+                  "sensor_timestamp_raw,host_monotonic_ns,host_utc_ms,raw_x,raw_y,raw_z," +
+                  "physical_x,physical_y,physical_z,units,status_flags,raw_packet_index"
+              )
+              newLine()
+            }
+          }
+          w.write(
+            listOf(
+              r.sessionId, r.sensorId, r.streamKind, r.earbudSide.label, r.segmentId, r.sampleIndex,
+              r.sensorTimestampRaw?.toString() ?: "",
+              r.hostMonotonicNs, r.hostUtcMs,
+              r.rawX, r.rawY, r.rawZ,
+              r.physicalX, r.physicalY, r.physicalZ,
+              r.units, r.statusFlags?.toString() ?: "", r.rawPacketIndex
+            ).joinToString(",")
+          )
+          w.newLine()
+        }
+      )
+    } finally {
+      writers.values.forEach { runCatching { it.flush(); it.close() } }
+    }
+  }
+
+  fun writeManifest(sessionDir: File): File {
+    val files = sessionDir.listFiles()?.sortedBy { it.name }.orEmpty()
+      .filter { it.isFile && it.name != "manifest.json" && it.name != "active_session.lock" }
+    val json = buildString {
+      appendLine("{")
+      appendLine("""  "schema_version": "apex_ski_manifest_v1",""")
+      appendLine("""  "session_id": ${JsonSerializer.escape(sessionDir.name)},""")
+      appendLine("""  "file_count": ${files.size},""")
+      appendLine("""  "files": [""")
+      files.forEachIndexed { idx, f ->
+        append("    {\"file_name\": ${JsonSerializer.escape(f.name)}, \"size_bytes\": ${f.length()}, \"sha256\": ${JsonSerializer.escape(sha256Hex(f))}}")
+        if (idx < files.lastIndex) append(",")
+        appendLine()
+      }
+      appendLine("  ]")
+      append("}")
+    }
+    val manifestFile = File(sessionDir, "manifest.json")
+    manifestFile.writeText(json)
+    return manifestFile
+  }
+
+  private fun writeReadme(sessionDir: File) {
+    val readme = File(sessionDir, "README.txt")
+    readme.writeText(
+      """
+      APEX SKI — Scientific IMU Dataset (Addendum v2.1)
+      Session Directory: ${sessionDir.name}
+
+      1. Scope: Acquisition-only scientific dataset. No interpolation, resampling,
+         altitude conversion, or real-time analytics were applied to raw data.
+      2. Clocks:
+         - Primary monotonic host clock: SystemClock.elapsedRealtimeNanos()
+         - Android SensorEvent.timestamp is preserved unmodified alongside callback arrival time.
+         - clock_anchors.csv maps host monotonic time to UTC for alignment with Garmin Fenix 7 Pro FIT files (~1s resolution).
+      3. Coordinates:
+         - Torso/Boot calibration profiles use right-handed convention: X=forward, Y=left, Z=upward.
+         - Raw CSV files preserve original sensor coordinate frames; calibration transforms are stored separately in calibration_*.json.
+      4. Integrity:
+         - Verify SHA-256 checksums in manifest.json before Python post-processing.
+      """.trimIndent()
+    )
+  }
+
+  private fun sha256Hex(file: File): String {
+    val md = MessageDigest.getInstance("SHA-256")
+    val buf = ByteArray(32 * 1024)
+    BufferedInputStream(FileInputStream(file), 32 * 1024).use { fis ->
+      while (true) {
+        val r = fis.read(buf)
+        if (r <= 0) break
+        md.update(buf, 0, r)
+      }
+    }
+    return md.digest().joinToString("") { "%02x".format(it) }
+  }
+
+  fun shareZipIntent(zipFile: File): Intent {
+    val ctx = requireNotNull(context) { "Android Context required to share via FileProvider" }
+    val uri: Uri = FileProvider.getUriForFile(
+      ctx,
+      "$packageName.fileprovider",
+      zipFile
+    )
+    return Intent(Intent.ACTION_SEND).apply {
+      type = "application/zip"
+      putExtra(Intent.EXTRA_STREAM, uri)
+      putExtra(Intent.EXTRA_SUBJECT, "Apex Ski Dataset: ${zipFile.nameWithoutExtension}")
+      addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    }
+  }
+}
