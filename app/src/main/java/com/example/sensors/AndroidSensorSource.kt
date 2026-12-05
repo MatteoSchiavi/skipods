@@ -191,7 +191,8 @@ class AndroidSensorSource(
     val completed = CompletableDeferred<Unit>()
     synchronized(flushLock) { pendingFlush = sensors to completed }
     return try {
-      sensorManager.flush(this) && withTimeoutOrNull(1000L) { completed.await(); true } == true
+      runCatching { sensorManager.flush(this) }.getOrDefault(false) &&
+        withTimeoutOrNull(1000L) { completed.await(); true } == true
     } finally {
       synchronized(flushLock) { pendingFlush = null }
     }
@@ -241,9 +242,11 @@ class AndroidSensorSource(
     }
     onSampleForUi?.invoke(sample)
 
-    val currentMap = _latestByType.value.toMutableMap()
-    currentMap[sensorType] = sample
-    _latestByType.value = currentMap
+    val latest = _latestByType.value
+    val previous = latest[sensorType]
+    if (previous == null || arrivalNs - previous.arrivalElapsedNs >= 200_000_000L) {
+      _latestByType.value = latest + (sensorType to sample)
+    }
   }
 
   override fun onAccuracyChanged(sensor: Sensor, accuracy: Int) {

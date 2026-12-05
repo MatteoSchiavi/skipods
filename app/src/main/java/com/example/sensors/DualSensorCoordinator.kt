@@ -132,8 +132,12 @@ class DualSensorCoordinator(
   @Volatile private var latestRawGyroForUi: AirPodsRawSample? = null
 
   // Track recent overlapping Left vs Right differences for controlled physical independence verification
-  private var overlapPairCount = 0
-  private var overlapDiffAccum = 0.0
+  private var leftOnlyMotionPairs = 0
+  private var rightOnlyMotionPairs = 0
+  private var verifiedConnectionSegment = -1
+  private var verifiedSensorSegment = -1
+  private var evidenceConnectionSegment = -1
+  private var evidenceSensorSegment = -1
   private var lastOverlapCheckNs = 0L
 
   @Volatile
@@ -157,10 +161,19 @@ class DualSensorCoordinator(
       refreshStatuses(monoClockNs())
     }
 
+    connectionManager.onStreamStopped = {
+      lastLeftArrivalNs = 0L
+      lastRightArrivalNs = 0L
+      lastUnknownArrivalNs = 0L
+      requestedLeftInSeg = -1
+      requestedRightInSeg = -1
+      refreshStatuses(monoClockNs())
+    }
+
     connectionManager.aapSession.onPrimarySideChanged = { _, _, _ ->
       dualPhysicalVerified = false
-      overlapPairCount = 0
-      overlapDiffAccum = 0.0
+      leftOnlyMotionPairs = 0
+      rightOnlyMotionPairs = 0
       refreshStatuses(monoClockNs())
     }
 
@@ -182,26 +195,35 @@ class DualSensorCoordinator(
 
   fun resetPhysicalIndependenceVerification() {
     dualPhysicalVerified = false
-    overlapPairCount = 0
-    overlapDiffAccum = 0.0
+    leftOnlyMotionPairs = 0
+    rightOnlyMotionPairs = 0
     _dualIndependenceNote.value = "Reset — run controlled H3/H4/H5 movement test with both active"
     refreshStatuses(monoClockNs())
   }
 
-  fun markDualIndependenceVerifiedIfOverlapping(): Boolean {
+  fun markDualIndependenceVerifiedIfOverlapping(): Boolean = connectionManager.betweenPackets {
     val now = monoClockNs()
     val timeoutNs = _freshnessTimeoutMs.value * 1_000_000L
-    val leftFresh = lastLeftArrivalNs > 0L && (now - lastLeftArrivalNs) <= timeoutNs
-    val rightFresh = lastRightArrivalNs > 0L && (now - lastRightArrivalNs) <= timeoutNs
-    return if (leftFresh && rightFresh && overlapPairCount >= 10 && (overlapDiffAccum / overlapPairCount) > 1.5) {
-      dualPhysicalVerified = true
-      _dualIndependenceNote.value = "VERIFIED ($overlapPairCount overlapping pairs, meanDelta=${"%.2f".format(overlapDiffAccum / overlapPairCount)})"
-      refreshStatuses(now)
-      true
+    val left = latestLeftForUi
+    val right = latestRightForUi
+    val conn = connectionManager.deviceRegistry.currentSegmentId()
+    val segment = connectionManager.deviceRegistry.currentSensorSegmentId()
+    val bothFresh = left != null && right != null &&
+      left.connectionSegmentId == conn && right.connectionSegmentId == conn &&
+      left.segmentId == segment && right.segmentId == segment &&
+      now - lastLeftArrivalNs in 0..timeoutNs && now - lastRightArrivalNs in 0..timeoutNs
+    val verified = bothFresh && evidenceConnectionSegment == conn && evidenceSensorSegment == segment &&
+      leftOnlyMotionPairs >= 5 && rightOnlyMotionPairs >= 5
+    dualPhysicalVerified = verified
+    if (verified) {
+      verifiedConnectionSegment = conn
+      verifiedSensorSegment = segment
+      _dualIndependenceNote.value = "Movimento separato registrato su entrambe le AirPods"
     } else {
-      _dualIndependenceNote.value = "Not verified (L_fresh=$leftFresh, R_fresh=$rightFresh, pairs=$overlapPairCount)"
-      false
+      _dualIndependenceNote.value = "Muovi un auricolare alla volta e tieni fermo l'altro. Sinistra: $leftOnlyMotionPairs · Destra: $rightOnlyMotionPairs"
     }
+    refreshStatuses(now)
+    verified
   }
 
   fun processDispatchedReport(report: DispatchedRemoteHidReport) {
@@ -217,15 +239,15 @@ class DualSensorCoordinator(
     val metrics = connectionManager.pipelineMetrics
 
     when {
-      dev != null && !dev.isDevmotion6 && !dev.isRawAccel && !dev.isRawGyro -> {
+      dev == null || (!dev.isDevmotion6 && !dev.isRawAccel && !dev.isRawGyro) -> {
         metrics.parserErrors.incrementAndGet()
         connectionManager.aapSession.recordInputReportOutcome(
           InputReportOutcome.REJECTED,
-          "Non-IMU service '${dev.accessoryService ?: dev.serviceName}' (wireId=${sub.deviceId}, len=${sub.payload.size})"
+          "Unclassified or non-IMU service '${dev?.accessoryService ?: dev?.serviceName}' (wireId=${sub.deviceId}, len=${sub.payload.size})"
         )
       }
 
-      dev == null || dev.isDevmotion6 -> {
+      dev.isDevmotion6 -> {
         val sampleIndex = when (side) {
           EarbudSide.LEFT -> leftHistoricalCount.incrementAndGet()
           EarbudSide.RIGHT -> rightHistoricalCount.incrementAndGet()
@@ -260,12 +282,14 @@ class DualSensorCoordinator(
           return
         }
 
+        connectionManager.observeMotion(arrivalNs, decoded)
         metrics.stage5ValidDecodedSamples.incrementAndGet()
         metrics.hostIntervalTracker.record(arrivalNs)
         decoded.sensorTimestampNs?.takeIf { it > 0L }?.let { metrics.deviceIntervalTracker.record(it) }
 
         val counterInt = decoded.sampleCounter?.toInt()
-        val isCounterDup = metrics.counterTracker.record(counterInt, segId)
+        val isCounterDup = side == connectionManager.aapSession.primarySide.value &&
+          metrics.counterTracker.record(counterInt, segId)
         if (isCounterDup) {
           metrics.duplicateReports.incrementAndGet()
         }
@@ -292,6 +316,10 @@ class DualSensorCoordinator(
           metrics.uiTelemetryDrops.incrementAndGet()
         }
 
+        val repeatedTimestamp = prev != null && prev.connectionSegmentId == connSegId && prev.segmentId == segId &&
+          decoded.sensorTimestampNs != null && decoded.sensorTimestampNs > 0L &&
+          decoded.sensorTimestampNs == prev.sensorTimestampNs && unchanged
+        if (repeatedTimestamp) return
         when (side) {
           EarbudSide.LEFT -> {
             latestLeftForUi = decoded
@@ -359,6 +387,7 @@ class DualSensorCoordinator(
         latestRawAccelForUi = raw
         connectionManager.aapSession.recordInputReportOutcome(InputReportOutcome.PROPAGATED)
         metrics.stage6SamplesDispatched.incrementAndGet()
+        connectionManager.observeMotion(arrivalNs)
         onRawForRecorder?.invoke(raw)
         if (_uiRawChannel.trySend(raw).isSuccess) {
           metrics.stage9SamplesDeliveredToUi.incrementAndGet()
@@ -407,6 +436,7 @@ class DualSensorCoordinator(
         latestRawGyroForUi = raw
         connectionManager.aapSession.recordInputReportOutcome(InputReportOutcome.PROPAGATED)
         metrics.stage6SamplesDispatched.incrementAndGet()
+        connectionManager.observeMotion(arrivalNs)
         onRawForRecorder?.invoke(raw)
         if (_uiRawChannel.trySend(raw).isSuccess) {
           metrics.stage9SamplesDeliveredToUi.incrementAndGet()
@@ -425,14 +455,21 @@ class DualSensorCoordinator(
   private fun checkOverlappingIndependence(nowNs: Long) {
     val l = latestLeftForUi ?: return
     val r = latestRightForUi ?: return
-    val timeoutNs = _freshnessTimeoutMs.value * 1_000_000L
-    if (abs(l.hostMonotonicNs - r.hostMonotonicNs) > timeoutNs) return
-    if (nowNs - lastOverlapCheckNs < 20_000_000L) return
+    if (l.connectionSegmentId != r.connectionSegmentId || l.segmentId != r.segmentId ||
+      l.sensorId == r.sensorId || abs(l.hostMonotonicNs - r.hostMonotonicNs) > 40_000_000L ||
+      nowNs - lastOverlapCheckNs < 25_000_000L) return
     lastOverlapCheckNs = nowNs
+    if (evidenceConnectionSegment != l.connectionSegmentId || evidenceSensorSegment != l.segmentId) {
+      evidenceConnectionSegment = l.connectionSegmentId
+      evidenceSensorSegment = l.segmentId
+      leftOnlyMotionPairs = 0
+      rightOnlyMotionPairs = 0
+    }
+    val leftSpeed = abs(l.gyroXDps) + abs(l.gyroYDps) + abs(l.gyroZDps)
+    val rightSpeed = abs(r.gyroXDps) + abs(r.gyroYDps) + abs(r.gyroZDps)
+    if (leftSpeed > 30f && rightSpeed < 8f) leftOnlyMotionPairs++
+    if (rightSpeed > 30f && leftSpeed < 8f) rightOnlyMotionPairs++
 
-    val gyroDiff = (abs(l.gyroXDps - r.gyroXDps) + abs(l.gyroYDps - r.gyroYDps) + abs(l.gyroZDps - r.gyroZDps)).toDouble()
-    overlapPairCount++
-    overlapDiffAccum += gyroDiff
   }
 
   fun refreshStatuses(nowNs: Long = monoClockNs()) {
@@ -448,18 +485,24 @@ class DualSensorCoordinator(
     val activeDevices = connectionManager.deviceRegistry.activeDevices.value
     val curSeg = connectionManager.deviceRegistry.currentSensorSegmentId()
 
-    val leftActive = lastLeftArrivalNs > 0L && (nowNs - lastLeftArrivalNs) <= timeoutNs
-    val rightActive = lastRightArrivalNs > 0L && (nowNs - lastRightArrivalNs) <= timeoutNs
-    val unknownActive = lastUnknownArrivalNs > 0L && (nowNs - lastUnknownArrivalNs) <= timeoutNs
+    val conn = connectionManager.deviceRegistry.currentSegmentId()
+    fun current(sample: AirPodsFusedSample?) = sample?.segmentId == curSeg && sample.connectionSegmentId == conn
+    val leftCurrent = current(latestLeftForUi)
+    val rightCurrent = current(latestRightForUi)
+    val unknownCurrent = current(latestUnknownForUi)
+    val leftActive = leftCurrent && lastLeftArrivalNs > 0 && nowNs - lastLeftArrivalNs in 0..timeoutNs
+    val rightActive = rightCurrent && lastRightArrivalNs > 0 && nowNs - lastRightArrivalNs in 0..timeoutNs
+    val unknownActive = unknownCurrent && lastUnknownArrivalNs > 0 && nowNs - lastUnknownArrivalNs in 0..timeoutNs
+    val verified = dualPhysicalVerified && verifiedConnectionSegment == conn && verifiedSensorSegment == curSeg
 
     val prevLeft = _leftStatus.value
     val prevRight = _rightStatus.value
 
     val newLeft = when {
       leftActive && rightActive ->
-        if (dualPhysicalVerified) StreamSourceState.DUAL_VERIFIED else StreamSourceState.DUAL_CANDIDATE
+        if (verified) StreamSourceState.DUAL_VERIFIED else StreamSourceState.DUAL_CANDIDATE
       leftActive -> StreamSourceState.STREAM_ACTIVE
-      lastLeftArrivalNs > 0L -> StreamSourceState.STREAM_STALE
+      leftCurrent && lastLeftArrivalNs > 0L -> StreamSourceState.STREAM_STALE
       requestedLeftInSeg == curSeg -> StreamSourceState.STREAM_REQUESTED
       activeDevices.any { it.side == EarbudSide.LEFT } -> StreamSourceState.DISCOVERED
       else -> StreamSourceState.UNAVAILABLE
@@ -467,9 +510,9 @@ class DualSensorCoordinator(
 
     val newRight = when {
       leftActive && rightActive ->
-        if (dualPhysicalVerified) StreamSourceState.DUAL_VERIFIED else StreamSourceState.DUAL_CANDIDATE
+        if (verified) StreamSourceState.DUAL_VERIFIED else StreamSourceState.DUAL_CANDIDATE
       rightActive -> StreamSourceState.STREAM_ACTIVE
-      lastRightArrivalNs > 0L -> StreamSourceState.STREAM_STALE
+      rightCurrent && lastRightArrivalNs > 0L -> StreamSourceState.STREAM_STALE
       requestedRightInSeg == curSeg -> StreamSourceState.STREAM_REQUESTED
       activeDevices.any { it.side == EarbudSide.RIGHT } -> StreamSourceState.DISCOVERED
       else -> StreamSourceState.UNAVAILABLE
@@ -477,7 +520,7 @@ class DualSensorCoordinator(
 
     val newUnknown = when {
       unknownActive -> StreamSourceState.IDENTITY_UNKNOWN
-      lastUnknownArrivalNs > 0L -> StreamSourceState.STREAM_STALE
+      unknownCurrent && lastUnknownArrivalNs > 0L -> StreamSourceState.STREAM_STALE
       else -> StreamSourceState.UNAVAILABLE
     }
 

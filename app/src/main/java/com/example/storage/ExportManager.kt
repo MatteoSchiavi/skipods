@@ -35,19 +35,20 @@ class ExportManager(
 
   constructor(context: Context) : this(context.filesDir, context.packageName, context)
 
-  suspend fun exportSessionToCsvAndZip(sessionDir: File): Result<File> = withContext(Dispatchers.IO) {
+  suspend fun exportSessionToCsvAndZip(sessionDir: File, includeCsv: Boolean = true): Result<File> = withContext(Dispatchers.IO) {
     runCatching {
-      if (!sessionDir.exists()) error("Session directory does not exist: ${sessionDir.absolutePath}")
+      check(sessionDir.isDirectory) { "Sessione non disponibile" }
+      check(!File(sessionDir, "active_session.lock").exists()) { "La sessione è ancora in scrittura" }
 
       // 1. Convert android_sensor_events.bin -> individual phone_*.csv files (only when samples exist)
       val androidBin = File(sessionDir, "android_sensor_events.bin")
-      if (androidBin.exists() && androidBin.length() > 8L) {
+      if (includeCsv && androidBin.exists() && androidBin.length() > 8L) {
         convertAndroidSensorsToCsv(sessionDir, androidBin)
       }
 
       // 2. Convert airpods_samples.bin -> imu_left_fused.csv, imu_right_fused.csv, imu_left_raw.csv, imu_right_raw.csv (only if data exists)
       val airPodsBin = File(sessionDir, "airpods_samples.bin")
-      if (airPodsBin.exists() && airPodsBin.length() > 8L) {
+      if (includeCsv && airPodsBin.exists() && airPodsBin.length() > 8L) {
         convertAirPodsToCsv(sessionDir, airPodsBin)
       }
 
@@ -55,24 +56,25 @@ class ExportManager(
       writeReadme(sessionDir)
 
       // 4. Generate SHA-256 manifest.json for every file in the session directory
-      writeManifest(sessionDir)
+      val exported = sessionFiles(sessionDir).filter { file ->
+        includeCsv || !(file.name.startsWith("phone_") || file.name.startsWith("imu_")) || file.extension != "csv"
+      }
+      val manifest = buildManifest(sessionDir.name, exported)
+      if (includeCsv) File(sessionDir, "manifest.json").writeSessionText(manifest)
 
       // 5. Package into ZIP archive under files/exports/
       val exportsDir = File(filesDir, "exports").apply { mkdirs() }
-      val zipFile = File(exportsDir, "${sessionDir.name}.zip")
-      ZipOutputStream(BufferedOutputStream(FileOutputStream(zipFile), 64 * 1024)).use { zos ->
-        val files = sessionDir.listFiles()?.sortedBy { it.name }.orEmpty()
-        val buf = ByteArray(32 * 1024)
-        for (f in files) {
-          if (!f.isFile || f.name == "active_session.lock") continue
-          zos.putNextEntry(ZipEntry("${sessionDir.name}/${f.name}"))
-          BufferedInputStream(FileInputStream(f), 32 * 1024).use { fis ->
-            while (true) {
-              val read = fis.read(buf)
-              if (read <= 0) break
-              zos.write(buf, 0, read)
-            }
+      val suffix = if (includeCsv) "" else "-binary"
+      val zipFile = File(exportsDir, "${sessionDir.name}$suffix.zip")
+      zipFile.replaceAtomically { temporary ->
+        ZipOutputStream(BufferedOutputStream(FileOutputStream(temporary), 64 * 1024)).use { zos ->
+          for (file in exported) {
+            zos.putNextEntry(ZipEntry("${sessionDir.name}/${file.name}"))
+            file.inputStream().use { it.copyTo(zos, 64 * 1024) }
+            zos.closeEntry()
           }
+          zos.putNextEntry(ZipEntry("${sessionDir.name}/manifest.json"))
+          zos.write(manifest.toByteArray(Charsets.UTF_8))
           zos.closeEntry()
         }
       }
@@ -100,13 +102,13 @@ class ExportManager(
           .append(sample.arrivalElapsedNs).append(',')
           .append(sample.accuracy)
         for (v in sample.values) {
-          sb.append(',').append(String.format(Locale.US, "%.7g", v))
+          sb.append(',').append(v)
         }
         writer.write(sb.toString())
         writer.newLine()
       }
     } finally {
-      writers.values.forEach { runCatching { it.flush(); it.close() } }
+      closeCsvWriters(writers.values)
     }
   }
 
@@ -216,17 +218,33 @@ class ExportManager(
         }
       )
     } finally {
-      writers.values.forEach { runCatching { it.flush(); it.close() } }
+      closeCsvWriters(writers.values)
     }
   }
 
-  fun writeManifest(sessionDir: File): File {
-    val files = sessionDir.listFiles()?.sortedBy { it.name }.orEmpty()
-      .filter { it.isFile && it.name != "manifest.json" && it.name != "active_session.lock" }
-    val json = buildString {
+  private fun closeCsvWriters(writers: Collection<BufferedWriter>) {
+    var failure: Exception? = null
+    for (writer in writers) {
+      try {
+        writer.close()
+      } catch (error: Exception) {
+        if (failure == null) failure = error else failure.addSuppressed(error)
+      }
+    }
+    failure?.let { throw it }
+  }
+
+  private fun sessionFiles(dir: File): List<File> = dir.listFiles()?.sortedBy { it.name }.orEmpty()
+    .filter { it.isFile && !it.name.startsWith('.') && it.name != "manifest.json" && it.name != "active_session.lock" }
+
+  fun writeManifest(sessionDir: File): File = File(sessionDir, "manifest.json").apply {
+    writeSessionText(buildManifest(sessionDir.name, sessionFiles(sessionDir)))
+  }
+
+  private fun buildManifest(sessionId: String, files: List<File>): String = buildString {
       appendLine("{")
       appendLine("""  "schema_version": "apex_ski_manifest_v1",""")
-      appendLine("""  "session_id": ${JsonSerializer.escape(sessionDir.name)},""")
+      appendLine("""  "session_id": ${JsonSerializer.escape(sessionId)},""")
       appendLine("""  "file_count": ${files.size},""")
       appendLine("""  "files": [""")
       files.forEachIndexed { idx, f ->
@@ -236,15 +254,11 @@ class ExportManager(
       }
       appendLine("  ]")
       append("}")
-    }
-    val manifestFile = File(sessionDir, "manifest.json")
-    manifestFile.writeText(json)
-    return manifestFile
   }
 
   private fun writeReadme(sessionDir: File) {
     val readme = File(sessionDir, "README.txt")
-    readme.writeText(
+    readme.writeSessionText(
       """
       APEX SKI — Scientific IMU Dataset (Addendum v2.1)
       Session Directory: ${sessionDir.name}

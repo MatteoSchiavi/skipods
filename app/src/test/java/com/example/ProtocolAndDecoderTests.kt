@@ -262,7 +262,7 @@ class ProtocolAndDecoderTests {
     assertFalse(tracker.record(102, segmentId = 1))
     assertFalse(tracker.record(104, segmentId = 1))
     assertFalse(tracker.record(106, segmentId = 1))
-    // Gap of +6 (missing 108 and 110 -> 2 samples at step=2)
+    // Step +6 describes the counter, independently of report loss.
     assertFalse(tracker.record(112, segmentId = 1))
     // Duplicate counter
     assertTrue(tracker.record(112, segmentId = 1))
@@ -270,7 +270,7 @@ class ProtocolAndDecoderTests {
     val snap = tracker.snapshot()
     assertEquals(2, snap.nominalStepObserved)
     assertEquals(1L, snap.discontinuityCount)
-    assertEquals(2L, snap.estimatedMissingCounterSamples)
+    assertEquals(1L, snap.stepHistogram[6])
     assertEquals(1L, snap.duplicateCounterCount)
   }
 
@@ -422,5 +422,30 @@ class ProtocolAndDecoderTests {
   @Test
   fun `StreamSourceState enum defines all 9 independent health states`() {
     assertEquals(9, StreamSourceState.entries.size)
+  }
+
+  @Test
+  fun `raw axes start after captured RemoteHID type and report ID`() {
+    val packet = "0001fd2fffff32c3feff394a00004b0b000000d11a5f12f5cd00000000"
+      .chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+    val result = AccelerometerDecoder.decode(
+      payload = packet, reportIdHint = 1, sessionId = "test", sensorId = "right-accel",
+      earbudSide = EarbudSide.RIGHT, segmentId = 1, sampleIndex = 1, sensorTimestampRaw = null,
+      hostMonotonicNs = 1, hostUtcMs = 1, statusFlags = null, rawPacketIndex = 1
+    )!!
+    assertEquals(listOf(-53251, -81102, 19001), listOf(result.rawX, result.rawY, result.rawZ))
+    assertFalse(result.unitsVerifiedFromDescriptor)
+    assertTrue(packet.contentEquals(result.originalReport))
+  }
+
+  @Test
+  fun `stationarity requires fresh device timestamps throughout the window`() {
+    val window = com.example.recording.StationaryWindow()
+    fun observe(host: Long, sensor: Long) = window.observe(host, sensor,
+      0f, 0f, 1f, true, 0f, 0f, 0f, true)
+    for (i in 1L..500) assertEquals(null, observe(i * 10_000_000, 1))
+    var candidates = 0
+    for (i in 1L..510) if (observe(6_000_000_000 + i * 10_000_000, i * 10_000_000) != null) candidates++
+    assertEquals(1, candidates)
   }
 }

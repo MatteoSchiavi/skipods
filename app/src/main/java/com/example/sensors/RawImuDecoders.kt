@@ -39,24 +39,29 @@ object DescriptorDrivenRawDecoder {
   ): AirPodsRawSample? {
     if (payload.size < 6) return null
 
-    val layout = resolveLayout(parsedDescriptor, reportIdHint, payload)
+    // The captured 29-byte RemoteHID motion report carries the type and HID ID as separate bytes.
+    val observedTypeAndId = payload.size == 29 && payload[0] == 0.toByte() && payload[1] == 1.toByte()
+    val hidPayload = if (observedTypeAndId) payload.copyOfRange(1, payload.size) else payload
+    val hidId = if (observedTypeAndId) 1 else reportIdHint
+    val layout = resolveLayout(parsedDescriptor, hidId, hidPayload)
     if (layout != null && layout.fields.size >= 3) {
       val dataStart = if (layout.hasReportIdPrefix) 1 else 0
-      if (dataStart + layout.totalBytes <= payload.size) {
-        val dataSlice = if (dataStart == 0) payload else payload.copyOfRange(dataStart, payload.size)
-        val vals = layout.fields.mapNotNull { f ->
+      val prefixMatches = !layout.hasReportIdPrefix || (hidPayload[0].toInt() and 0xFF) == layout.reportId
+      if (prefixMatches && dataStart + layout.totalBytes <= hidPayload.size) {
+        val dataSlice = if (dataStart == 0) hidPayload else hidPayload.copyOfRange(dataStart, hidPayload.size)
+        val vals = layout.fields.map { f ->
           HidReportDescriptorParser.readSignedIntBits(dataSlice, f.bitOffset, f.bitSize, f.isSigned)?.toInt()
         }
-        if (vals.size >= 3) {
+        if (vals.all { it != null }) {
           // Pick the 3 primary axis fields (or first 3 fields) and preserve remaining integer fields
           val axisIndices = findAxisIndices(layout)
           val f0 = layout.fields[axisIndices[0]]
           val f1 = layout.fields[axisIndices[1]]
           val f2 = layout.fields[axisIndices[2]]
-          val rx = vals[axisIndices[0]]
-          val ry = vals[axisIndices[1]]
-          val rz = vals[axisIndices[2]]
-          val extras = vals.filterIndexed { idx, _ -> idx !in axisIndices }.toIntArray()
+          val rx = requireNotNull(vals[axisIndices[0]])
+          val ry = requireNotNull(vals[axisIndices[1]])
+          val rz = requireNotNull(vals[axisIndices[2]])
+          val extras = vals.filterIndexed { idx, _ -> idx !in axisIndices }.filterNotNull().toIntArray()
 
           val s0 = f0.verifiedScale
           val s1 = f1.verifiedScale
@@ -107,11 +112,16 @@ object DescriptorDrivenRawDecoder {
     val (rx, ry, rz, layoutLabel) = when {
       payload.size >= 12 -> {
         val hasHintPrefix = payload.size >= 13 && reportIdHint != null && firstByteId == reportIdHint
-        val offset = if (hasHintPrefix || payload.size == 13) 1 else 0
+        val offset = when {
+          observedTypeAndId -> 2
+          hasHintPrefix || payload.size == 13 -> 1
+          else -> 0
+        }
         val x = buf.getInt(offset)
         val y = buf.getInt(offset + 4)
         val z = buf.getInt(offset + 8)
-        QuadStr(x, y, z, "UNVERIFIED_INT32_WORDS")
+        val label = if (observedTypeAndId) "UNVERIFIED_INT32_AFTER_TYPE_AND_ID" else "UNVERIFIED_INT32_WORDS"
+        QuadStr(x, y, z, label)
       }
       payload.size >= 6 -> {
         val hasHintPrefix = payload.size >= 7 && reportIdHint != null && firstByteId == reportIdHint
@@ -161,14 +171,14 @@ object DescriptorDrivenRawDecoder {
     payload: ByteArray
   ): HidInputReportLayout? {
     if (parsed == null) return null
-    if (reportIdHint != null) {
-      parsed.reportsById[reportIdHint]?.let { return it }
-    }
     if (payload.isNotEmpty()) {
       val firstByteId = payload[0].toInt() and 0xFF
       parsed.reportsById[firstByteId]?.let { candidate ->
         if (candidate.hasReportIdPrefix) return candidate
       }
+    }
+    if (reportIdHint != null) {
+      parsed.reportsById[reportIdHint]?.takeIf { !it.hasReportIdPrefix }?.let { return it }
     }
     return parsed.defaultInputLayout
   }

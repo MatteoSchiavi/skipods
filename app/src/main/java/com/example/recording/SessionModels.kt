@@ -18,6 +18,7 @@ enum class SessionMarkerType(val isManual: Boolean, val label: String) {
   SHORT_TURN_TEST(true, "Short Turn Test"),
   LONG_TURN_TEST(true, "Long Turn Test"),
   CUSTOM_MARKER(true, "Custom Marker"),
+  REMOUNT(true, "Supporto riposizionato"),
 
   // Internal resilience / integrity events
   SOURCE_CONNECTED(false, "Source Connected"),
@@ -25,7 +26,10 @@ enum class SessionMarkerType(val isManual: Boolean, val label: String) {
   PRIMARY_CHANGED(false, "Primary Earbud Changed"),
   STREAM_GAP(false, "Stream Gap Detected"),
   QUEUE_OVERFLOW(false, "Queue Overflow"),
-  CLOCK_JUMP(false, "System Clock Jump")
+  HEALTH_WARNING(false, "Avviso acquisizione"),
+  CLOCK_JUMP(false, "System Clock Jump"),
+  LUNCH_PAUSE(false, "Pausa pranzo"),
+  LUNCH_RESUME(false, "Ripresa dalla pausa")
 }
 
 data class SessionEvent(

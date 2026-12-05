@@ -298,6 +298,8 @@ class ApexSkiViewModel(application: Application) : AndroidViewModel(application)
     // Collect AirPods fused UI telemetry independently per physical/unassigned identity
     viewModelScope.launch {
       coordinator.uiFusedFlow.collect { s ->
+        calibrationEngine.ingestBootSample(s)
+        if (!_chartsEnabled.value || !app.isScreenInteractive.value) return@collect
         synchronized(ringLock) {
           when (s.earbudSide) {
             EarbudSide.LEFT -> leftRings.add(s)
@@ -311,6 +313,7 @@ class ApexSkiViewModel(application: Application) : AndroidViewModel(application)
     // Collect AirPods raw accel/gyro UI telemetry
     viewModelScope.launch {
       coordinator.uiRawFlow.collect { r ->
+        if (!_chartsEnabled.value || !app.isScreenInteractive.value) return@collect
         val vx = if (r.unitsVerifiedFromDescriptor && !r.physicalX.isNaN()) r.physicalX else r.rawX.toFloat()
         val vy = if (r.unitsVerifiedFromDescriptor && !r.physicalY.isNaN()) r.physicalY else r.rawY.toFloat()
         val vz = if (r.unitsVerifiedFromDescriptor && !r.physicalZ.isNaN()) r.physicalZ else r.rawZ.toFloat()
@@ -445,9 +448,9 @@ class ApexSkiViewModel(application: Application) : AndroidViewModel(application)
     }
   }
 
-  fun runThroughputBenchmark(durationSec: Int = 10) {
-    connectionManager.runThroughputBenchmark(durationSec = durationSec)
-    _statusBanner.value = "Started ${durationSec}s throughput benchmark in ${operatingMode.value.label}."
+  fun runThroughputBenchmark(targetHz: Int) {
+    if (recorderState.value.isRecording || recorderState.value.isFinalizing) return
+    connectionManager.runThroughputBenchmark(durationSec = 60, targetHz = targetHz)
   }
 
   fun verifyDualIndependence() {
@@ -499,6 +502,10 @@ class ApexSkiViewModel(application: Application) : AndroidViewModel(application)
 
   fun startRecording() {
     viewModelScope.launch {
+      if (connectionManager.benchmarkResult.value.running) {
+        _statusBanner.value = "Attendi la conclusione della prova AirPods."
+        return@launch
+      }
       val res = sessionRecorder.startSession(
         sessionNameInput = _sessionNameDraft.value,
         samplingConfig = _samplingConfig.value,
@@ -517,6 +524,15 @@ class ApexSkiViewModel(application: Application) : AndroidViewModel(application)
       }.onFailure { err ->
         _statusBanner.value = "Failed to start recording: ${err.message}"
       }
+    }
+  }
+
+  fun toggleLunchPause() {
+    viewModelScope.launch {
+      val pause = !recorderState.value.isPaused
+      sessionRecorder.setLunchPaused(pause).onSuccess {
+        _statusBanner.value = if (pause) "Pausa pranzo registrata" else "Acquisizione ripresa"
+      }.onFailure { error -> _statusBanner.value = error.message }
     }
   }
 
@@ -539,6 +555,7 @@ class ApexSkiViewModel(application: Application) : AndroidViewModel(application)
   }
 
   fun setCalibrationTarget(target: CalibrationTarget) {
+    if (target != _calibrationTarget.value) calibrationEngine.resetWizard()
     _calibrationTarget.value = target
     when (target) {
       CalibrationTarget.TORSO -> {
@@ -564,17 +581,23 @@ class ApexSkiViewModel(application: Application) : AndroidViewModel(application)
 
   fun startCalibrationWizard() {
     viewModelScope.launch {
-      if (!androidSensorSource.isRunning.value) {
+      val target = _calibrationTarget.value
+      if (recorderState.value.isPaused || (target != CalibrationTarget.TORSO && !recorderState.value.isRecording)) {
+        _statusBanner.value = "Avvia l’acquisizione prima di calibrare lo scarpone."
+        return@launch
+      }
+      if (target == CalibrationTarget.TORSO && !androidSensorSource.isRunning.value) {
         androidSensorSource.start(_samplingConfig.value)
       }
       if (recorderState.value.isRecording) {
         sessionRecorder.addMarker(SessionMarkerType.CALIBRATION_START, _calibrationTarget.value.label)
       }
-      calibrationEngine.beginWizard()
+      calibrationEngine.beginWizard(target, SystemClock.elapsedRealtimeNanos())
     }
   }
 
   fun advanceCalibrationWizard() {
+    val previousPhase = calibrationEngine.phase.value
     val profile = calibrationEngine.advancePhase(
       target = _calibrationTarget.value,
       mountingLocation = _calMountingLocation.value,
@@ -591,6 +614,8 @@ class ApexSkiViewModel(application: Application) : AndroidViewModel(application)
         )
       }
       _statusBanner.value = "Saved ${profile.target.label} calibration (${profile.calibrationQuality.name})."
+    } else if (calibrationEngine.phase.value == previousPhase) {
+      _statusBanner.value = "Dati insufficienti per questo passaggio. Ripeti il movimento o riavvia la calibrazione se hai cambiato sensore."
     }
   }
 
@@ -637,10 +662,10 @@ class ApexSkiViewModel(application: Application) : AndroidViewModel(application)
     )
   }
 
-  fun exportSession(sessionId: String) {
+  fun exportSession(sessionId: String, includeCsv: Boolean = true) {
     viewModelScope.launch {
-      _statusBanner.value = "Exporting CSVs & ZIP for $sessionId..."
-      val res = sessionRepository.exportSession(sessionId)
+      _statusBanner.value = if (includeCsv) "Esporto CSV e ZIP" else "Esporto i dati binari"
+      val res = sessionRepository.exportSession(sessionId, includeCsv)
       res.onSuccess { zip ->
         _statusBanner.value = "Exported ${zip.name} (${zip.length() / 1024} KB)"
       }.onFailure { err ->
@@ -752,7 +777,7 @@ class ApexSkiViewModel(application: Application) : AndroidViewModel(application)
         appendLine("   Host Arrival Intervals: actualHz=${String.format(Locale.US, "%.2f", pipe.hostArrivalIntervals.actualHz)} mean=${String.format(Locale.US, "%.2f", pipe.hostArrivalIntervals.meanMs)}ms median=${String.format(Locale.US, "%.2f", pipe.hostArrivalIntervals.medianMs)}ms p95=${String.format(Locale.US, "%.2f", pipe.hostArrivalIntervals.p95Ms)}ms p99=${String.format(Locale.US, "%.2f", pipe.hostArrivalIntervals.p99Ms)}ms max=${String.format(Locale.US, "%.2f", pipe.hostArrivalIntervals.maxMs)}ms")
         appendLine("   Device Timestamp Intervals: actualHz=${String.format(Locale.US, "%.2f", pipe.deviceTimestampIntervals.actualHz)} mean=${String.format(Locale.US, "%.2f", pipe.deviceTimestampIntervals.meanMs)}ms median=${String.format(Locale.US, "%.2f", pipe.deviceTimestampIntervals.medianMs)}ms p95=${String.format(Locale.US, "%.2f", pipe.deviceTimestampIntervals.p95Ms)}ms p99=${String.format(Locale.US, "%.2f", pipe.deviceTimestampIntervals.p99Ms)}ms max=${String.format(Locale.US, "%.2f", pipe.deviceTimestampIntervals.maxMs)}ms")
         val ca = pipe.counterAnalysis
-        appendLine("   Empirical Counter Step: nominalStep=${ca.nominalStepObserved ?: "--"} transitions=${ca.totalTransitions} discontinuities=${ca.discontinuityCount} missingEst=${ca.estimatedMissingCounterSamples} wraps=${ca.wrapCount} dupCounters=${ca.duplicateCounterCount} histogram=${ca.stepHistogram}")
+        appendLine("   Empirical Counter Step: nominalStep=${ca.nominalStepObserved ?: "--"} transitions=${ca.totalTransitions} discontinuities=${ca.discontinuityCount} wraps=${ca.wrapCount} dupCounters=${ca.duplicateCounterCount} histogram=${ca.stepHistogram}")
         if (pipe.overflowBySource.isNotEmpty()) {
           appendLine("   Queue Overflows by Source:")
           pipe.overflowBySource.values.forEach { ov ->

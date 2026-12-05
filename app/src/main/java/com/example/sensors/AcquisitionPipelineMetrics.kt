@@ -17,7 +17,6 @@ data class CounterStepSnapshot(
   val totalTransitions: Long = 0L,
   val nominalStepObserved: Int? = null,
   val discontinuityCount: Long = 0L,
-  val estimatedMissingCounterSamples: Long = 0L,
   val wrapCount: Long = 0L,
   val duplicateCounterCount: Long = 0L,
   val stepHistogram: Map<Int, Long> = emptyMap()
@@ -215,7 +214,6 @@ class DeviceCounterTracker {
   private var wrapCount = 0L
   private var dupCount = 0L
   private var discontinuityCount = 0L
-  private var estimatedMissing = 0L
   private val stepCounts = HashMap<Int, Long>(16)
 
   @Synchronized
@@ -226,7 +224,6 @@ class DeviceCounterTracker {
     wrapCount = 0L
     dupCount = 0L
     discontinuityCount = 0L
-    estimatedMissing = 0L
     stepCounts.clear()
   }
 
@@ -266,8 +263,6 @@ class DeviceCounterTracker {
 
     if (delta > nominalStep && nominalStep > 0) {
       discontinuityCount++
-      val skipped = ((delta - nominalStep) / nominalStep).coerceAtLeast(1)
-      estimatedMissing += skipped
     }
     return false
   }
@@ -282,7 +277,6 @@ class DeviceCounterTracker {
       totalTransitions = totalTransitions,
       nominalStepObserved = dominant,
       discontinuityCount = discontinuityCount,
-      estimatedMissingCounterSamples = estimatedMissing,
       wrapCount = wrapCount,
       duplicateCounterCount = dupCount,
       stepHistogram = stepCounts.toMap()

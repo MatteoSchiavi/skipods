@@ -23,6 +23,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -64,6 +65,7 @@ class ClassicL2capTransport(
   private val packetIndexCounter = AtomicLong(0)
   private val rxPacketCounter = AtomicLong(0)
   private val txPacketCounter = AtomicLong(0)
+  private val socketGeneration = AtomicLong(0)
   override var onPacketCallback: ((TimestampedPacket) -> Unit)? = null
   private var activeSocket: BluetoothSocket? = null
   private var outputStream: OutputStream? = null
@@ -504,6 +506,8 @@ class ClassicL2capTransport(
 
   private fun startReaderLoop(inputStream: InputStream, negotiatedRxMtu: Int) {
     readJob?.cancel()
+    val generation = socketGeneration.get()
+    val segment = currentSegmentId
     readJob = scope.launch {
       val bufferSize = maxOf(8192, negotiatedRxMtu.coerceAtLeast(0) + 1024)
       val buffer = ByteArray(bufferSize)
@@ -511,11 +515,9 @@ class ClassicL2capTransport(
       try {
         while (isActive) {
           val bytesRead = inputStream.read(buffer)
+          if (!isActive || socketGeneration.get() != generation) break
           if (bytesRead <= 0) {
-            if (bytesRead < 0) {
-              onProtocolLog("L2CAP stream EOF")
-              break
-            }
+            if (bytesRead < 0) throw java.io.EOFException("L2CAP stream EOF")
             continue
           }
           val ts = SystemClock.elapsedRealtimeNanos()
@@ -526,7 +528,7 @@ class ClassicL2capTransport(
             packetIndex = idx,
             monotonicNs = ts,
             direction = PacketDirection.RX,
-            segmentId = currentSegmentId,
+            segmentId = segment,
             transportId = transportId,
             payload = payload
           )
@@ -535,15 +537,8 @@ class ClassicL2capTransport(
         }
       } catch (ce: CancellationException) {
         throw ce
-      } catch (e: Throwable) {
-        onProtocolLog("L2CAP reader terminated: ${e.javaClass.simpleName}: ${e.message}")
-        _diagnostics.value = _diagnostics.value.copy(
-          state = TransportConnectionState.DISCONNECTED,
-          socketConnected = false,
-          rxPacketCount = rxPacketCounter.get(),
-          txPacketCount = txPacketCounter.get(),
-          lastErrorMessage = e.message
-        )
+      } catch (e: Exception) {
+        if (isActive) reportIoError(generation, e)
       }
     }
   }
@@ -551,19 +546,22 @@ class ClassicL2capTransport(
   override fun syncPacketCounts() {
     val rx = rxPacketCounter.get()
     val tx = txPacketCounter.get()
-    val cur = _diagnostics.value
-    if (cur.rxPacketCount != rx || cur.txPacketCount != tx) {
-      _diagnostics.value = cur.copy(rxPacketCount = rx, txPacketCount = tx)
+    _diagnostics.update { current ->
+      if (current.rxPacketCount != rx || current.txPacketCount != tx) current.copy(rxPacketCount = rx, txPacketCount = tx)
+      else current
     }
   }
 
   override suspend fun send(payload: ByteArray, segmentId: Int): Result<Unit> =
     withContext(Dispatchers.IO) {
+      val generation = socketGeneration.get()
+      if (segmentId != currentSegmentId) return@withContext Result.failure(IllegalStateException("Stale L2CAP segment"))
       val out = outputStream
         ?: return@withContext Result.failure(IllegalStateException("L2CAP output stream not open"))
       return@withContext try {
         out.write(payload)
         out.flush()
+        if (socketGeneration.get() != generation) return@withContext Result.failure(IllegalStateException("L2CAP connection changed"))
         val ts = SystemClock.elapsedRealtimeNanos()
         val idx = packetIndexCounter.incrementAndGet()
         val tx = txPacketCounter.incrementAndGet()
@@ -577,22 +575,38 @@ class ClassicL2capTransport(
         )
         onPacketCallback?.invoke(packet)
         _outgoingPackets.tryEmit(packet)
-        val cur = _diagnostics.value
-        _diagnostics.value = cur.copy(txPacketCount = tx)
+        _diagnostics.update { current ->
+          if (socketGeneration.get() == generation) current.copy(txPacketCount = tx) else current
+        }
         Result.success(Unit)
-      } catch (e: Throwable) {
-        onProtocolLog("L2CAP write failed: ${e.message}")
+      } catch (cancelled: CancellationException) {
+        throw cancelled
+      } catch (e: Exception) {
+        reportIoError(generation, e)
         Result.failure(e)
       }
     }
 
   private fun closeSocketOnly() {
+    socketGeneration.incrementAndGet()
     readJob?.cancel()
     readJob = null
-    runCatching { outputStream?.close() }
-    outputStream = null
     runCatching { activeSocket?.close() }
     activeSocket = null
+    outputStream = null
+  }
+
+  private fun reportIoError(generation: Long, error: Exception) {
+    if (socketGeneration.get() != generation) return
+    onProtocolLog("L2CAP I/O terminated: ${error.javaClass.simpleName}: ${error.message}")
+    _diagnostics.update { current ->
+      if (socketGeneration.get() == generation) current.copy(
+        state = TransportConnectionState.ERROR,
+        blocker = TransportBlocker.IO_ERROR,
+        socketConnected = false,
+        lastErrorMessage = error.message
+      ) else current
+    }
   }
 
   override suspend fun disconnect() = withContext(Dispatchers.IO) {

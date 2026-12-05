@@ -208,6 +208,7 @@ object JsonSerializer {
     appendLine("""  "sensor_to_body_rotation_matrix_row_major": [${p.rotationMatrixRowMajor.joinToString(", ")}],""")
     appendLine("""  "quaternion_wxyz": [${p.quaternionWxyz.joinToString(", ")}],""")
     appendLine("""  "gyroscope_bias": [${p.gyroBias.joinToString(", ")}],""")
+    appendLine("""  "gyroscope_bias_units": "rad/s",""")
     appendLine("""  "gravity_baseline": [${p.gravityBaseline.joinToString(", ")}],""")
     appendLine("""  "stationary_std_dev": ${numOrNull(p.stationaryStdDev)},""")
     appendLine("""  "calibration_quality": ${escape(p.calibrationQuality.name)},""")
@@ -233,7 +234,10 @@ object JsonSerializer {
     pipelineMetrics: PipelineMetricsSnapshot? = null,
     framesWithPreSessionBytes: Long,
     phoneFifoDrained: Boolean,
-    rawPacketsWritten: Long
+    rawPacketsWritten: Long,
+    prerollChunks: Int,
+    pendingBytesAtStop: Int,
+    signalObservationCounts: Map<String, Long>
   ): String = buildString {
     appendLine("{")
     appendLine("""  "session_id": ${escape(sessionId)},""")
@@ -245,6 +249,10 @@ object JsonSerializer {
     appendLine("""  "frames_with_pre_session_or_missing_initial_packet": $framesWithPreSessionBytes,""")
     appendLine("""  "phone_fifo_drained": $phoneFifoDrained,""")
     appendLine("""  "raw_packets_written": $rawPacketsWritten,""")
+    appendLine("""  "raw_preroll_chunks_written": $prerollChunks,""")
+    appendLine("""  "pending_reassembly_bytes_at_stop": $pendingBytesAtStop,""")
+    val signalCounts = signalObservationCounts.entries.joinToString(", ") { "${escape(it.key)}: ${it.value}" }
+    appendLine("""  "signal_observation_counts": {$signalCounts},""")
     appendLine("""  "stream_stats_scope": "written_samples_by_source_and_segment",""")
     appendLine("""  "clock_sync_estimates_scope": "provisional_fit_using_receive_time",""")
     if (pipelineMetrics != null) {

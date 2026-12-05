@@ -42,7 +42,7 @@ class SessionRecorderTest {
     val repository = SessionRepository(folder.root, export)
     val recorder = SessionRecorder(
       context, DualSensorCoordinator(connection, phone), connection, CalibrationEngine(),
-      ClockAnchorManager(), repository, export
+      ClockAnchorManager(utcClockMs = { 1_700_000_000_000L + SystemClock.elapsedRealtime() }), repository, export
     )
     val config = SamplingConfig()
     val first = recorder.startSession("First", config).getOrThrow()
@@ -53,6 +53,11 @@ class SessionRecorderTest {
     recorder.addMarker(SessionMarkerType.SESSION_START)
     recorder.addMarker(SessionMarkerType.SESSION_END)
     recorder.addMarker(SessionMarkerType.RUN_START)
+    recorder.setLunchPaused(true).getOrThrow()
+    assertTrue(recorder.state.value.isPaused)
+    oldSink(sample, 2L)
+    recorder.setLunchPaused(false).getOrThrow()
+    assertFalse(recorder.state.value.isPaused)
     assertTrue(recorder.startSession("Overlapping", config).isFailure)
     assertEquals(first, recorder.stopSession().getOrThrow())
     assertEquals(null, recorder.stopSession().getOrThrow())
@@ -64,7 +69,8 @@ class SessionRecorderTest {
 
     val firstDir = File(repository.sessionsRoot, first)
     val secondDir = File(repository.sessionsRoot, second)
-    assertEvents(firstDir, listOf("SESSION_START", "RUN_START", "SESSION_END"))
+    assertEvents(firstDir, listOf("SESSION_START", "RUN_START", "LUNCH_PAUSE", "LUNCH_RESUME", "SESSION_END"))
+    assertTrue(File(firstDir, "writer_checkpoint.json").isFile)
     assertEvents(secondDir, listOf("SESSION_START", "SESSION_END"))
     assertWrittenCount(firstDir, 1L)
     assertWrittenCount(secondDir, 0L)

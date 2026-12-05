@@ -63,6 +63,9 @@ class AacpFrameReassembler(
   fun pendingBytes(): Int = size
 
   @Synchronized
+  fun pendingPacketIndices(): Set<Long> = spans.mapTo(linkedSetOf()) { it.packetIndex }
+
+  @Synchronized
   fun ingestChunk(chunk: ByteArray, monotonicNs: Long, packetIndex: Long): ReassemblyResult {
     if (chunk.isEmpty()) {
       return ReassemblyResult(emptyList(), emptyList(), size)

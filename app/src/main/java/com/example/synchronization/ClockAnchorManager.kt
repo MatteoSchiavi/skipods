@@ -10,6 +10,9 @@ enum class ClockAnchorReason {
   SESSION_START,
   PERIODIC,
   CLOCK_CHANGE,
+  SOURCE_CHANGE,
+  PAUSE,
+  RESUME,
   SESSION_END
 }
 

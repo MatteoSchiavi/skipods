@@ -274,11 +274,13 @@ fun DeviceAndDiagnosticsScreen(
                   enabled = diag.state == TransportConnectionState.CONNECTED,
                   modifier = Modifier.testTag("lab_test_simultaneous_button")
                 ) { Text("Test Simultaneous") }
-                OutlinedButton(
-                  onClick = { viewModel.runThroughputBenchmark(10) },
-                  enabled = diag.state == TransportConnectionState.CONNECTED && !benchmark.running,
-                  modifier = Modifier.testTag("lab_benchmark_button")
-                ) { Text(if (benchmark.running) "Benchmarking..." else "10s Benchmark") }
+                listOf(50, 100).forEach { hz ->
+                  OutlinedButton(
+                    onClick = { viewModel.runThroughputBenchmark(hz) },
+                    enabled = diag.state == TransportConnectionState.CONNECTED && !benchmark.running,
+                    modifier = Modifier.testTag("lab_benchmark_${hz}_button")
+                  ) { Text("Prova fused $hz Hz") }
+                }
                 OutlinedButton(
                   onClick = { viewModel.exportDiagnosticBundle() },
                   modifier = Modifier.testTag("lab_export_bundle_button")
@@ -391,10 +393,10 @@ fun DeviceAndDiagnosticsScreen(
               )
               val ca = pipe.counterAnalysis
               Text(
-                "Counter u16: nominalStep=${ca.nominalStepObserved ?: "--"} | missingEst=${ca.estimatedMissingCounterSamples} | " +
+                "Counter u16: nominalStep=${ca.nominalStepObserved ?: "--"} | | " +
                   "wraps=${ca.wrapCount} | dups=${ca.duplicateCounterCount} | hist=${ca.stepHistogram}",
                 style = MaterialTheme.typography.labelSmall,
-                color = if (ca.estimatedMissingCounterSamples > 0) SignalAmber else AlpineMint
+                color = if (ca.discontinuityCount > 0) SignalAmber else AlpineMint
               )
               Text(
                 "Reassembly: frames=${aapDiag.reassembledAacpFrames} (frag=${aapDiag.fragmentedAacpFrames}, coal=${aapDiag.coalescedAacpFrames}, resync=${aapDiag.reassemblyResyncEvents}) | Switches=${aapDiag.primarySwitchCount}",

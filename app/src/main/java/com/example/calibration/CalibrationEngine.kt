@@ -2,6 +2,7 @@ package com.example.calibration
 
 import com.example.protocol.EarbudSide
 import com.example.sensors.AndroidSensorSample
+import com.example.sensors.AirPodsFusedSample
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -29,7 +30,7 @@ enum class CalibrationPhase(val title: String, val instruction: String) {
   ),
   GUIDED_PITCH_ROTATION(
     "Step 2: Guided Forward/Back Pitch",
-    "Perform 3 slow, controlled forward-backward tilts (~30 deg) to identify the forward X-axis & lateral Y-axis."
+    "Start with a slow forward tilt. Repeat three controlled forward-backward tilts to identify the lateral axis."
   ),
   GUIDED_ROLL_ROTATION(
     "Step 3: Guided Left/Right Roll",
@@ -45,7 +46,7 @@ data class CalibrationProfile(
   val phoneOrientation: String,
   val rotationMatrixRowMajor: List<Float>, // 3x3 sensor-to-body matrix
   val quaternionWxyz: List<Float>, // w, x, y, z
-  val gyroBias: List<Float>, // rad/s (phone) or deg/s (AirPods)
+  val gyroBias: List<Float>, // rad/s, including converted AirPods calibration observations
   val gravityBaseline: List<Float>,
   val stationaryStdDev: Float,
   val calibrationQuality: CalibrationQuality,
@@ -80,9 +81,23 @@ class CalibrationEngine {
   private val stationaryGyro = mutableListOf<FloatArray>()
   private val pitchGyro = mutableListOf<FloatArray>()
   private val rollGyro = mutableListOf<FloatArray>()
-  val rawCalibrationSamples = mutableListOf<AndroidSensorSample>()
+  private val rawCalibrationSamples = mutableListOf<AndroidSensorSample>()
+  private var activeTarget = CalibrationTarget.TORSO
+  private var stationaryStartedNs = 0L
+  private var bootSource: Triple<String, Int, Int>? = null
+  private var bootLastSensorNs = 0L
+  private var bootSourceChanged = false
 
-  fun beginWizard() {
+  @Synchronized
+  fun snapshotRawCalibrationSamples(): List<AndroidSensorSample> = rawCalibrationSamples.toList()
+
+  @Synchronized
+  fun beginWizard(target: CalibrationTarget, monotonicNs: Long) {
+    activeTarget = target
+    stationaryStartedNs = monotonicNs
+    bootSource = null
+    bootLastSensorNs = 0L
+    bootSourceChanged = false
     stationaryAccel.clear()
     stationaryGyro.clear()
     pitchGyro.clear()
@@ -92,6 +107,7 @@ class CalibrationEngine {
     _phase.value = CalibrationPhase.STATIONARY_UPRIGHT
   }
 
+  @Synchronized
   fun advancePhase(
     target: CalibrationTarget,
     mountingLocation: String,
@@ -100,18 +116,24 @@ class CalibrationEngine {
     utcMs: Long,
     monotonicNs: Long
   ): CalibrationProfile? {
+    if (target != activeTarget || bootSourceChanged) return null
     return when (_phase.value) {
       CalibrationPhase.STATIONARY_UPRIGHT -> {
+        if (monotonicNs - stationaryStartedNs < 10_000_000_000L || stationaryAccel.size < 100 || stationaryGyro.size < 100 ||
+          norm(meanVector(stationaryGyro, floatArrayOf(0f, 0f, 0f))) > 0.1f ||
+          computeStdDevMagnitude(stationaryAccel, meanVector(stationaryAccel, floatArrayOf(0f, 0f, 0f))) > 0.5f) return null
         _phase.value = CalibrationPhase.GUIDED_PITCH_ROTATION
         _progress.value = 0.35f
         null
       }
       CalibrationPhase.GUIDED_PITCH_ROTATION -> {
+        if (pitchGyro.count { norm(it) > 0.15f } < 20) return null
         _phase.value = CalibrationPhase.GUIDED_ROLL_ROTATION
         _progress.value = 0.7f
         null
       }
       CalibrationPhase.GUIDED_ROLL_ROTATION -> {
+        if (rollGyro.count { norm(it) > 0.15f } < 20) return null
         val profile = computeProfile(
           target = target,
           mountingLocation = mountingLocation,
@@ -138,20 +160,48 @@ class CalibrationEngine {
     _progress.value = 0f
   }
 
+  @Synchronized
   fun ingestSample(sample: AndroidSensorSample, isAccel: Boolean, isGyro: Boolean) {
-    if (_phase.value == CalibrationPhase.IDLE || _phase.value == CalibrationPhase.COMPLETED) return
+    if (activeTarget != CalibrationTarget.TORSO || !collecting() || (!isAccel && !isGyro) || sample.values.size < 3) return
     if (rawCalibrationSamples.size < 20_000) {
       rawCalibrationSamples.add(sample)
     }
-    if (sample.values.size < 3) return
     val xyz = floatArrayOf(sample.values[0], sample.values[1], sample.values[2])
+    addObservation(xyz, isAccel, isGyro)
+  }
+
+  @Synchronized
+  fun ingestBootSample(sample: AirPodsFusedSample) {
+    val side = when (activeTarget) {
+      CalibrationTarget.LEFT_BOOT -> EarbudSide.LEFT
+      CalibrationTarget.RIGHT_BOOT -> EarbudSide.RIGHT
+      CalibrationTarget.TORSO -> return
+    }
+    if (!collecting() || sample.earbudSide != side || !sample.isValid) return
+    val identity = Triple(sample.sensorId, sample.connectionSegmentId, sample.segmentId)
+    if (bootSource != null && bootSource != identity) bootSourceChanged = true
+    if (bootSourceChanged) return
+    val deviceNs = sample.sensorTimestampNs ?: return
+    if (deviceNs <= bootLastSensorNs) return
+    bootSource = identity
+    bootLastSensorNs = deviceNs
+    addObservation(floatArrayOf(-sample.gravityXG * 9.80665f, -sample.gravityYG * 9.80665f,
+      -sample.gravityZG * 9.80665f), true, false)
+    addObservation(floatArrayOf(sample.gyroXDps * 0.017453293f, sample.gyroYDps * 0.017453293f,
+      sample.gyroZDps * 0.017453293f), false, true)
+  }
+
+  private fun collecting() = _phase.value != CalibrationPhase.IDLE && _phase.value != CalibrationPhase.COMPLETED
+
+  private fun addObservation(xyz: FloatArray, isAccel: Boolean, isGyro: Boolean) {
+    if (!xyz.all { it.isFinite() }) return
     when (_phase.value) {
       CalibrationPhase.STATIONARY_UPRIGHT -> {
-        if (isAccel) stationaryAccel.add(xyz)
-        if (isGyro) stationaryGyro.add(xyz)
+        if (isAccel && stationaryAccel.size < 20_000) stationaryAccel.add(xyz)
+        if (isGyro && stationaryGyro.size < 20_000) stationaryGyro.add(xyz)
       }
-      CalibrationPhase.GUIDED_PITCH_ROTATION -> if (isGyro) pitchGyro.add(xyz)
-      CalibrationPhase.GUIDED_ROLL_ROTATION -> if (isGyro) rollGyro.add(xyz)
+      CalibrationPhase.GUIDED_PITCH_ROTATION -> if (isGyro && pitchGyro.size < 20_000) pitchGyro.add(xyz)
+      CalibrationPhase.GUIDED_ROLL_ROTATION -> if (isGyro && rollGyro.size < 20_000) rollGyro.add(xyz)
       else -> Unit
     }
   }
@@ -246,14 +296,15 @@ class CalibrationEngine {
   }
 
   private fun dominantAxisVector(samples: List<FloatArray>, defaultAxis: FloatArray): FloatArray {
-    if (samples.isEmpty()) return defaultAxis
+    val first = samples.firstOrNull { norm(it) > 0.15f } ?: return defaultAxis
     var sx = 0f
     var sy = 0f
     var sz = 0f
     for (s in samples) {
-      sx += abs(s[0])
-      sy += abs(s[1])
-      sz += abs(s[2])
+      val sign = if (dot(first, s) < 0f) -1 else 1
+      sx += sign * s[0]
+      sy += sign * s[1]
+      sz += sign * s[2]
     }
     val v = floatArrayOf(sx, sy, sz)
     return if (norm(v) < 1e-4f) defaultAxis else normalize(v)

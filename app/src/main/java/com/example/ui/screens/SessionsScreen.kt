@@ -109,6 +109,7 @@ fun SessionsScreen(
             goproInput = ""
           },
           onExport = { viewModel.exportSession(session.sessionId) },
+          onExportBinary = { viewModel.exportSession(session.sessionId, includeCsv = false) },
           onShare = { viewModel.shareSessionZip(session.sessionId) },
           onDelete = { viewModel.deleteSession(session.sessionId) }
         )
@@ -164,6 +165,7 @@ private fun SessionCard(
   session: SessionSummary,
   onAttachGarmin: () -> Unit,
   onExport: () -> Unit,
+  onExportBinary: () -> Unit,
   onShare: () -> Unit,
   onDelete: () -> Unit
 ) {
@@ -211,6 +213,9 @@ private fun SessionCard(
         Spacer(Modifier.size(6.dp))
         Text("Export CSV+ZIP")
       }
+      OutlinedButton(
+        onClick = onExportBinary
+      ) { Text("ZIP binario") }
       OutlinedButton(
         onClick = onShare,
         modifier = Modifier.testTag("share_session_${session.sessionId}")

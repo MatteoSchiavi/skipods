@@ -151,6 +151,17 @@ class ExampleRobolectricTest {
         assertTrue(zf.getEntry("test_session_export/imu_left_fused.csv") != null)
         assertTrue(zf.getEntry("test_session_export/manifest.json") != null)
       }
+      val binary = exportManager.exportSessionToCsvAndZip(sessionDir, includeCsv = false).getOrThrow()
+      ZipFile(binary).use { zf ->
+        assertTrue(zf.getEntry("test_session_export/android_sensor_events.bin") != null)
+        assertEquals(null, zf.getEntry("test_session_export/phone_barometer.csv"))
+        val entry = zf.getEntry("test_session_export/manifest.json")
+        val binaryManifest = zf.getInputStream(entry).bufferedReader().use { JsonSerializer.parseObject(it.readText())!! }
+        assertEquals(zf.size() - 1, (binaryManifest["file_count"] as Number).toInt())
+      }
+      File(sessionDir, "active_session.lock").writeText("active")
+      assertTrue(exportManager.exportSessionToCsvAndZip(sessionDir).isFailure)
+      ZipFile(zipFile).use { assertTrue(it.getEntry("test_session_export/manifest.json") != null) }
     } finally {
       tempRoot.deleteRecursively()
     }
@@ -175,6 +186,8 @@ class ExampleRobolectricTest {
       )
       File(dir, "metadata.json").writeText(JsonSerializer.sessionMetadataToJson(meta))
       File(dir, "active_session.lock").writeText("1700000000000\n5000000\n")
+      File(dir, "writer_checkpoint.json").writeText("{\"monotonic_ns\":1005000000,\"utc_ms\":1700000001000}")
+      val capture = File(dir, "android_sensor_events.bin").apply { writeBytes(byteArrayOf(1, 2, 3)) }
 
       repo.scanAndRecoverInterruptedSessions()
 
@@ -182,6 +195,8 @@ class ExampleRobolectricTest {
       assertTrue(repo.recoveredSessionIds.value.contains("crashed_session_01"))
       val summary = repo.sessions.value.first { it.sessionId == "crashed_session_01" }
       assertTrue(summary.recoveredFromCrash)
+      assertEquals(1000L, summary.durationMs)
+      assertTrue(capture.readBytes().contentEquals(byteArrayOf(1, 2, 3)))
 
       repo.attachGarminReference("crashed_session_01", "garmin_12345.fit", "GX010012.MP4")
       val updated = repo.sessions.value.first { it.sessionId == "crashed_session_01" }

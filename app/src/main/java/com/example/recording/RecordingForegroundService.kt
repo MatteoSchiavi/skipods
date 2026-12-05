@@ -20,6 +20,7 @@ import androidx.core.app.ServiceCompat
 import com.example.ApexSkiApplication
 import com.example.MainActivity
 import com.example.R
+import com.example.protocol.EarbudSide
 import com.example.synchronization.ClockAnchorReason
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -41,6 +42,10 @@ class RecordingForegroundService : Service() {
     const val NOTIFICATION_ID = 4101
     private const val ERROR_CHANNEL_ID = "apex_ski_recording_errors"
     private const val ERROR_NOTIFICATION_ID = 4102
+    private const val GUARDIAN_CHANNEL_ID = "apex_ski_guardian"
+    private const val GUARDIAN_NOTIFICATION_ID = 4103
+    private const val HEARTBEAT_MS = 5 * 60 * 1000L
+    private const val SOURCE_GRACE_MS = 20_000L
     const val ACTION_START = "com.example.action.START_RECORDING_SERVICE"
     const val ACTION_STOP = "com.example.action.STOP_RECORDING_SERVICE"
   }
@@ -60,6 +65,10 @@ class RecordingForegroundService : Service() {
   }
 
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+    if (intent == null && !app.sessionRecorder.state.value.isRecording) {
+      stopSelf(startId)
+      return START_NOT_STICKY
+    }
     if (intent?.action == ACTION_STOP) {
       scope.launch {
         app.sessionRecorder.stopSession().exceptionOrNull()?.let { notifyRecordingError() }
@@ -101,20 +110,56 @@ class RecordingForegroundService : Service() {
     monitorJob?.cancel()
     monitorJob = scope.launch {
       var ticks = 0
+      var lastHeartbeat = SystemClock.elapsedRealtime()
+      var resumedAt = lastHeartbeat
+      var wasPaused = false
+      var lastIssue: String? = null
+      val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
       while (isActive) {
         val state = app.sessionRecorder.state.value
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         if (state.recordingError != null) {
           notifyRecordingError()
           stopSelf()
           break
         }
         nm.notify(NOTIFICATION_ID, buildNotification(state))
-
-        if (state.isRecording && ticks % 15 == 0) {
-          // Every 30 seconds: record clock anchor + battery/health snapshot without extra BT requests
-          app.sessionRecorder.recordClockAnchor(ClockAnchorReason.PERIODIC)
-          app.sessionRecorder.recordBatteryHealth(sampleBatteryAndHealth(state))
+        val nowMs = SystemClock.elapsedRealtime()
+        if (state.isPaused) {
+          if (!wasPaused) {
+            wakeLock?.let { if (it.isHeld) it.release() }
+            nm.cancel(GUARDIAN_NOTIFICATION_ID)
+          }
+          wasPaused = true
+        } else if (state.isRecording && !state.isFinalizing) {
+          if (wasPaused) {
+            acquireWakeLock()
+            resumedAt = nowMs
+            lastHeartbeat = nowMs
+            lastIssue = null
+            wasPaused = false
+          }
+          val health = sampleBatteryAndHealth(state)
+          if (ticks % 15 == 0) {
+            app.sessionRecorder.recordClockAnchor(ClockAnchorReason.PERIODIC)
+            app.sessionRecorder.recordBatteryHealth(health)
+          }
+          if (state.availableStorageBytes in 1 until (64L * 1024 * 1024)) {
+            val saved = app.sessionRecorder.stopSession().isSuccess
+            postGuardian("Spazio quasi esaurito", if (saved) "Sessione chiusa. Da fermo, esporta i dati e libera spazio."
+              else "Registrazione interrotta. Da fermo, controlla il recupero della sessione.")
+            stopSelf()
+            break
+          }
+          val issue = guardianIssue(state, health, nowMs, nowMs - resumedAt >= SOURCE_GRACE_MS)
+          if (issue != null && issue != lastIssue) {
+            postGuardian("Controlla la registrazione", issue)
+            app.sessionRecorder.addMarker(SessionMarkerType.HEALTH_WARNING, issue)
+          } else if (issue == null && (lastIssue != null || nowMs - lastHeartbeat >= HEARTBEAT_MS)) {
+            val sources = if (state.expectsAirPods) "Pixel e AirPods" else "Pixel"
+            postGuardian("Registrazione regolare", "$sources stanno scrivendo dati.")
+            lastHeartbeat = nowMs
+          }
+          lastIssue = issue
         }
         if (!state.isRecording && !state.isFinalizing && ticks > 2) {
           stopSelf()
@@ -123,6 +168,28 @@ class RecordingForegroundService : Service() {
         ticks++
         delay(2000L)
       }
+    }
+  }
+
+  private fun guardianIssue(state: RecorderLiveState, health: BatteryHealthSample, nowMs: Long, checkSources: Boolean): String? {
+    val nowNs = nowMs * 1_000_000L
+    fun stale(lastNs: Long) = lastNs == 0L || nowNs - lastNs > 12_000_000_000L
+    val airPodBattery = listOfNotNull(health.airPodLeftBatteryPercent, health.airPodRightBatteryPercent).minOrNull()
+    return when {
+      state.availableStorageBytes in 1 until (512L * 1024 * 1024) -> "Spazio sotto 512 MB. Da fermo, chiudi ed esporta la sessione."
+      health.phoneBatteryPercent in 0..10 -> "Pixel al ${health.phoneBatteryPercent}%. Da fermo, collega una batteria."
+      checkSources && stale(state.lastPhoneWriteNs) -> "Dati Pixel assenti. Da fermo, controlla i sensori nell’app."
+      checkSources && state.expectsAirPods && stale(state.lastAirPodWriteNs) ->
+        "Flusso AirPods fermo. Il Pixel continua. Da fermo, controlla custodia e connessione."
+      checkSources && EarbudSide.LEFT in state.expectedAirPodSides && stale(state.lastLeftWriteNs) ->
+        "Flusso AirPod sinistra fermo. Da fermo, controlla la connessione."
+      checkSources && EarbudSide.RIGHT in state.expectedAirPodSides && stale(state.lastRightWriteNs) ->
+        "Flusso AirPod destra fermo. Da fermo, controlla la connessione."
+      state.queueOverflows > 0L -> "Registrati scarti nella coda. Da fermo, controlla memoria e profilo."
+      health.phoneBatteryPercent in 11..20 -> "Batteria Pixel sotto il 20%."
+      airPodBattery != null && airPodBattery <= 10 -> "Batteria AirPods al $airPodBattery%. Ricarica alla prossima sosta."
+      airPodBattery != null && airPodBattery <= 20 -> "Batteria AirPods sotto il 20%."
+      else -> null
     }
   }
 
@@ -152,8 +219,8 @@ class RecordingForegroundService : Service() {
       phoneBatteryPercent = pct,
       phoneBatteryTempC = tempC,
       phoneChargingState = chargingStr,
-      airPodLeftBatteryPercent = apBattery?.leftPercent,
-      airPodRightBatteryPercent = apBattery?.rightPercent,
+      airPodLeftBatteryPercent = apBattery?.leftPercent?.takeIf { it in 1..100 },
+      airPodRightBatteryPercent = apBattery?.rightPercent?.takeIf { it in 1..100 },
       availableStorageBytes = state.availableStorageBytes,
       queueUtilizationPercent = qPct,
       bluetoothStatus = btState,
@@ -240,23 +307,30 @@ class RecordingForegroundService : Service() {
       nm.createNotificationChannel(NotificationChannel(
         ERROR_CHANNEL_ID, "Errori registrazione Apex Ski", NotificationManager.IMPORTANCE_DEFAULT
       ))
+      nm.createNotificationChannel(NotificationChannel(
+        GUARDIAN_CHANNEL_ID, "Stato acquisizione Apex Ski", NotificationManager.IMPORTANCE_DEFAULT
+      ))
     }
   }
 
   private fun notifyRecordingError() {
+    postGuardian("Registrazione interrotta", "Da fermo, controlla la sessione e lo spazio disponibile nell’app.", true)
+  }
+
+  private fun postGuardian(title: String, message: String, error: Boolean = false) {
     val openIntent = PendingIntent.getActivity(
       this, 0, Intent(this, MainActivity::class.java),
       PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
     )
-    val notification = NotificationCompat.Builder(this, ERROR_CHANNEL_ID)
+    val notification = NotificationCompat.Builder(this, if (error) ERROR_CHANNEL_ID else GUARDIAN_CHANNEL_ID)
       .setSmallIcon(R.mipmap.ic_launcher)
-      .setContentTitle("Apex Ski · Registrazione interrotta")
-      .setContentText("Da fermo, controlla la sessione e lo spazio disponibile nell’app.")
+      .setContentTitle("Apex Ski · $title")
+      .setContentText(message)
       .setContentIntent(openIntent)
       .setAutoCancel(true)
       .build()
     val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-    nm.notify(ERROR_NOTIFICATION_ID, notification)
+    nm.notify(if (error) ERROR_NOTIFICATION_ID else GUARDIAN_NOTIFICATION_ID, notification)
   }
 
   override fun onDestroy() {

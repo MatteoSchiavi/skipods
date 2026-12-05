@@ -1,6 +1,5 @@
 package com.example.synchronization
 
-import kotlin.math.abs
 import kotlin.math.sqrt
 
 data class SyncEstimate(
@@ -18,7 +17,8 @@ data class SyncEstimate(
 )
 
 /**
- * Estimates affine clock mapping t_host_ns = a * t_sensor_ns + b per physical sensor,
+ * Fits the observed host receive time. The offset includes transport latency.
+ * Estimates an affine mapping t_host_ns = a * t_sensor_ns + b per physical sensor,
  * connection segment, and sensor segment.
  *
  * - Rejects zero / negative timestamps from polluting the linear regression while tracking them
@@ -36,11 +36,11 @@ class ClockDriftEstimator(
   private var t0Host: Long = 0L
   private var lastSensorTs: Long = Long.MIN_VALUE
 
-  private var sumX = 0.0
-  private var sumY = 0.0
-  private var sumXX = 0.0
-  private var sumXY = 0.0
-  private var sumResidualSq = 0.0
+  private var meanX = 0.0
+  private var meanY = 0.0
+  private var centeredXX = 0.0
+  private var centeredXY = 0.0
+  private var centeredYY = 0.0
   private var resetCount = 0L
 
   @Synchronized
@@ -54,12 +54,13 @@ class ClockDriftEstimator(
       // Clock rollover or sensor reset detected -> restart regression window cleanly
       resetCount++
       n = 0L
-      sumX = 0.0
-      sumY = 0.0
-      sumXX = 0.0
-      sumXY = 0.0
-      sumResidualSq = 0.0
+      meanX = 0.0
+      meanY = 0.0
+      centeredXX = 0.0
+      centeredXY = 0.0
+      centeredYY = 0.0
     }
+    if (sensorTsNs == lastSensorTs) return
     lastSensorTs = sensorTsNs
 
     if (n == 0L) {
@@ -71,17 +72,13 @@ class ClockDriftEstimator(
     val y = (hostMonotonicNs - t0Host).toDouble() / 1_000_000_000.0 // seconds
 
     n++
-    sumX += x
-    sumY += y
-    sumXX += x * x
-    sumXY += x * y
-
-    if (n >= 5L) {
-      val est = currentEstimate()
-      val predictedHostNs = est.slopeA * sensorTsNs + est.offsetBNs
-      val errMs = (hostMonotonicNs - predictedHostNs) / 1_000_000.0
-      sumResidualSq += errMs * errMs
-    }
+    val dx = x - meanX
+    val dy = y - meanY
+    meanX += dx / n
+    meanY += dy / n
+    centeredXX += dx * (x - meanX)
+    centeredXY += dx * (y - meanY)
+    centeredYY += dy * (y - meanY)
   }
 
   @Synchronized
@@ -101,14 +98,12 @@ class ClockDriftEstimator(
         isEstimated = false
       )
     }
-    val denom = n * sumXX - sumX * sumX
-    val a = if (abs(denom) > 1e-9) (n * sumXY - sumX * sumY) / denom else 1.0
-    val meanX = sumX / n
-    val meanY = sumY / n
-    val bSeconds = (meanY - a * meanX)
-    val bNs = (t0Host - a * t0Sensor) + bSeconds * 1_000_000_000.0
+    val usable = centeredXX > 0.0
+    val a = if (usable) centeredXY / centeredXX else 1.0
+    val bNs = (t0Host - a * t0Sensor) + (meanY - a * meanX) * 1_000_000_000.0
     val driftPpm = (a - 1.0) * 1_000_000.0
-    val rmsJitterMs = if (n > 5L) sqrt(sumResidualSq / (n - 4L)) else 0.0
+    val residualSecondsSquared = (centeredYY - 2 * a * centeredXY + a * a * centeredXX).coerceAtLeast(0.0)
+    val rmsJitterMs = if (usable) sqrt(residualSecondsSquared / n) * 1000.0 else 0.0
 
     return SyncEstimate(
       sourceId = sourceId,
@@ -121,7 +116,7 @@ class ClockDriftEstimator(
       driftPpm = driftPpm,
       residualJitterMs = rmsJitterMs,
       rolloverOrResetCount = resetCount,
-      isEstimated = n >= 10L
+      isEstimated = n >= 10L && usable
     )
   }
 }

@@ -97,6 +97,7 @@ fun RecorderScreen(
                 text = when {
                   rec.recordingError != null -> "REGISTRAZIONE INTERROTTA"
                   rec.isFinalizing -> "SALVATAGGIO IN CORSO"
+                  rec.isPaused -> "PAUSA PRANZO"
                   rec.isRecording -> "ACQUISITION ACTIVE"
                   else -> "STANDBY INSTRUMENT"
                 },
@@ -194,6 +195,12 @@ fun RecorderScreen(
               text = if (rec.isRecording) "STOP & FINALIZE DATASET" else "START ACQUISITION",
               style = MaterialTheme.typography.labelLarge
             )
+          }
+
+          if (rec.isRecording && !rec.isFinalizing) {
+            OutlinedButton(onClick = viewModel::toggleLunchPause) {
+              Text(if (rec.isPaused) "Riprendi acquisizione" else "Pausa pranzo")
+            }
           }
 
           Text(
