@@ -1,5 +1,6 @@
 package com.example.protocol
 
+import com.example.sensors.OperatingMode
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -15,8 +16,10 @@ enum class InputReportOutcome {
 }
 
 /**
- * Manages the Apple Accessory Protocol (AAP/AACP) state machine, RemoteHID service discovery,
- * automatic devmotion6 activation triggers, and granular InputReport/SetReport/GetReport diagnostics.
+ * Manages the Apple Accessory Protocol (AAP/AACP) state machine, bounded AACP frame reassembly,
+ * RemoteHID active-segment service discovery, and reception-time identity resolution.
+ * Supports OperatingMode switching (DEEP_DIAGNOSTICS vs SKI_ENDURANCE) to avoid per-packet
+ * hex string formatting and StateFlow copying during endurance recording.
  */
 class AapSession(
   val registry: RemoteHidDeviceRegistry,
@@ -37,14 +40,57 @@ class AapSession(
   private val _diagnosticsSnapshot = MutableStateFlow(AapDiagnosticsSnapshot())
   val diagnosticsSnapshot: StateFlow<AapDiagnosticsSnapshot> = _diagnosticsSnapshot.asStateFlow()
 
+  val frameReassembler = AacpFrameReassembler()
+
   private val txGeneration = AtomicInteger(0)
   private val inputSeqCounter = AtomicLong(0)
+
+  // Atomic hot-path counters (never allocate or copy StateFlow per packet in endurance mode)
+  private val totalInputReports = AtomicLong(0)
+  private val propagatedInputReports = AtomicLong(0)
+  private val unchangedInputReports = AtomicLong(0)
+  private val rejectedInputReports = AtomicLong(0)
+  private val reassembledFrameCounter = AtomicLong(0)
+  private val fragmentedFrameCounter = AtomicLong(0)
+  private val coalescedFrameCounter = AtomicLong(0)
+  private val resyncEventCounter = AtomicLong(0)
+  private val primarySwitchCounter = AtomicLong(0)
+  private val setReportResponseCounter = AtomicLong(0)
+  private val getReportResponseCounter = AtomicLong(0)
+  private val decoderErrorCounter = AtomicLong(0)
+
+  @Volatile
+  var operatingMode: OperatingMode = OperatingMode.DEEP_DIAGNOSTICS
+
+  // Metadata fields updated infrequently or under lock
+  @Volatile private var handshakeSentHex: String? = null
+  @Volatile private var handshakeAckReceived: Boolean = false
+  @Volatile private var handshakeAckHex: String? = null
+  @Volatile private var setFeaturesSentHex: String? = null
+  @Volatile private var enableNotificationsSentHex: String? = null
+  @Volatile private var hostConnectSentHex: String? = null
+  @Volatile private var hostConnectGeneration: Int? = null
+  @Volatile private var lastSetReportTarget: String? = null
+  @Volatile private var lastSetReportTxHex: String? = null
+  @Volatile private var lastSetReportResponseHex: String? = null
+  @Volatile private var lastSetReportStatusByte: Int? = null
+  @Volatile private var lastGetReportTxHex: String? = null
+  @Volatile private var lastGetReportResponseHex: String? = null
+  @Volatile private var lastGetReportVerifiedIntervalUs: Int? = null
+
+  private val firstTenLock = Any()
+  private val firstTenReports = ArrayList<RawInputReportDiagnostic>(10)
+  private val unrecognizedDescriptors = ArrayDeque<String>(20)
+  private val recentErrors = ArrayDeque<String>(20)
 
   @Volatile
   var onActivationRequested: ((VirtualHidDevice, String) -> Unit)? = null
 
   @Volatile
-  var onPrimarySideChanged: ((EarbudSide, Int) -> Unit)? = null
+  var onPrimarySideChanged: ((EarbudSide, Int, Int) -> Unit)? = null
+
+  @Volatile
+  var onReassembledFrame: ((AacpFrameReassembler.ReassembledFrame) -> Unit)? = null
 
   fun nextGeneration(): Int = txGeneration.incrementAndGet() and 0xFF
 
@@ -56,6 +102,38 @@ class AapSession(
   fun reset() {
     txGeneration.set(0)
     inputSeqCounter.set(0)
+    totalInputReports.set(0)
+    propagatedInputReports.set(0)
+    unchangedInputReports.set(0)
+    rejectedInputReports.set(0)
+    reassembledFrameCounter.set(0)
+    fragmentedFrameCounter.set(0)
+    coalescedFrameCounter.set(0)
+    resyncEventCounter.set(0)
+    primarySwitchCounter.set(0)
+    setReportResponseCounter.set(0)
+    getReportResponseCounter.set(0)
+    decoderErrorCounter.set(0)
+    handshakeSentHex = null
+    handshakeAckReceived = false
+    handshakeAckHex = null
+    setFeaturesSentHex = null
+    enableNotificationsSentHex = null
+    hostConnectSentHex = null
+    hostConnectGeneration = null
+    lastSetReportTarget = null
+    lastSetReportTxHex = null
+    lastSetReportResponseHex = null
+    lastSetReportStatusByte = null
+    lastGetReportTxHex = null
+    lastGetReportResponseHex = null
+    lastGetReportVerifiedIntervalUs = null
+    synchronized(firstTenLock) {
+      firstTenReports.clear()
+      unrecognizedDescriptors.clear()
+      recentErrors.clear()
+    }
+    frameReassembler.reset()
     registry.clear()
     _battery.value = null
     _primarySide.value = EarbudSide.UNKNOWN
@@ -65,81 +143,175 @@ class AapSession(
   }
 
   fun recordHandshakeSent(bytes: ByteArray) {
-    _diagnosticsSnapshot.value = _diagnosticsSnapshot.value.copy(
-      handshakeSentHex = bytes.toHex()
-    )
+    handshakeSentHex = bytes.toHex()
+    publishDiagnosticsSnapshot()
   }
 
   fun recordSetFeaturesSent(bytes: ByteArray) {
-    _diagnosticsSnapshot.value = _diagnosticsSnapshot.value.copy(
-      setFeaturesSentHex = bytes.toHex()
-    )
+    setFeaturesSentHex = bytes.toHex()
+    publishDiagnosticsSnapshot()
   }
 
   fun recordEnableNotificationsSent(bytes: ByteArray) {
-    _diagnosticsSnapshot.value = _diagnosticsSnapshot.value.copy(
-      enableNotificationsSentHex = bytes.toHex()
-    )
+    enableNotificationsSentHex = bytes.toHex()
+    publishDiagnosticsSnapshot()
   }
 
   fun recordHostConnectSent(bytes: ByteArray, generation: Int) {
-    _diagnosticsSnapshot.value = _diagnosticsSnapshot.value.copy(
-      hostConnectSentHex = bytes.toHex(),
-      hostConnectGeneration = generation
-    )
+    hostConnectSentHex = bytes.toHex()
+    hostConnectGeneration = generation
+    publishDiagnosticsSnapshot()
   }
 
   fun recordSetReportSent(targetDescription: String, bytes: ByteArray) {
-    _diagnosticsSnapshot.value = _diagnosticsSnapshot.value.copy(
-      lastSetReportTarget = targetDescription,
-      lastSetReportTxHex = bytes.toHex()
-    )
+    lastSetReportTarget = targetDescription
+    lastSetReportTxHex = bytes.toHex()
+    publishDiagnosticsSnapshot()
   }
 
   fun recordGetReportSent(bytes: ByteArray) {
-    _diagnosticsSnapshot.value = _diagnosticsSnapshot.value.copy(
-      lastGetReportTxHex = bytes.toHex()
-    )
+    lastGetReportTxHex = bytes.toHex()
+    publishDiagnosticsSnapshot()
   }
 
   fun recordInputReportOutcome(
     outcome: InputReportOutcome,
     detailReason: String? = null
   ) {
-    val cur = _diagnosticsSnapshot.value
-    val nextErrors = if (outcome == InputReportOutcome.REJECTED && detailReason != null) {
-      (cur.recentDecoderErrors + detailReason).takeLast(20)
-    } else {
-      cur.recentDecoderErrors
+    when (outcome) {
+      InputReportOutcome.PROPAGATED -> propagatedInputReports.incrementAndGet()
+      InputReportOutcome.UNCHANGED -> unchangedInputReports.incrementAndGet()
+      InputReportOutcome.REJECTED -> {
+        rejectedInputReports.incrementAndGet()
+        if (detailReason != null) {
+          synchronized(firstTenLock) {
+            if (recentErrors.size >= 20) recentErrors.removeFirst()
+            recentErrors.addLast(detailReason)
+          }
+        }
+      }
     }
-    _diagnosticsSnapshot.value = when (outcome) {
-      InputReportOutcome.PROPAGATED -> cur.copy(
-        decodedPropagatedInputReports = cur.decodedPropagatedInputReports + 1,
-        recentDecoderErrors = nextErrors
-      )
-      InputReportOutcome.UNCHANGED -> cur.copy(
-        decodedUnchangedInputReports = cur.decodedUnchangedInputReports + 1,
-        recentDecoderErrors = nextErrors
-      )
-      InputReportOutcome.REJECTED -> cur.copy(
-        rejectedInputReports = cur.rejectedInputReports + 1,
-        recentDecoderErrors = nextErrors
-      )
+    if (operatingMode == OperatingMode.DEEP_DIAGNOSTICS && outcome == InputReportOutcome.REJECTED) {
+      publishDiagnosticsSnapshot()
     }
   }
 
-  fun handleIncomingPacket(packet: ByteArray, monotonicNs: Long): List<RemoteHidSubPacket> {
+  /**
+   * Builds and publishes an atomic coherent snapshot of diagnostics without per-packet allocation overhead
+   * during SKI_ENDURANCE mode. Invoked once per second by coordinator/ViewModel and on control events.
+   */
+  fun publishDiagnosticsSnapshot(): AapDiagnosticsSnapshot {
+    val snap = synchronized(firstTenLock) {
+      AapDiagnosticsSnapshot(
+        handshakeSentHex = handshakeSentHex,
+        handshakeAckReceived = handshakeAckReceived,
+        handshakeAckHex = handshakeAckHex,
+        setFeaturesSentHex = setFeaturesSentHex,
+        enableNotificationsSentHex = enableNotificationsSentHex,
+        hostConnectSentHex = hostConnectSentHex,
+        hostConnectGeneration = hostConnectGeneration,
+        lastSetReportTarget = lastSetReportTarget,
+        lastSetReportTxHex = lastSetReportTxHex,
+        setReportResponseCount = setReportResponseCounter.get(),
+        lastSetReportResponseHex = lastSetReportResponseHex,
+        lastSetReportStatusByte = lastSetReportStatusByte,
+        lastGetReportTxHex = lastGetReportTxHex,
+        getReportResponseCount = getReportResponseCounter.get(),
+        lastGetReportResponseHex = lastGetReportResponseHex,
+        lastGetReportVerifiedIntervalUs = lastGetReportVerifiedIntervalUs,
+        totalInputReportsReceived = totalInputReports.get(),
+        rejectedInputReports = rejectedInputReports.get(),
+        decodedUnchangedInputReports = unchangedInputReports.get(),
+        decodedPropagatedInputReports = propagatedInputReports.get(),
+        reassembledAacpFrames = reassembledFrameCounter.get(),
+        fragmentedAacpFrames = fragmentedFrameCounter.get(),
+        coalescedAacpFrames = coalescedFrameCounter.get(),
+        reassemblyResyncEvents = resyncEventCounter.get(),
+        primarySwitchCount = primarySwitchCounter.get(),
+        connectionSegmentId = registry.currentSegmentId(),
+        sensorSegmentId = registry.currentSensorSegmentId(),
+        firstTenRawInputReports = firstTenReports.toList(),
+        unrecognizedDescriptors = unrecognizedDescriptors.toList(),
+        recentDecoderErrors = recentErrors.toList()
+      )
+    }
+    _decoderErrors.value = decoderErrorCounter.get()
+    _diagnosticsSnapshot.value = snap
+    return snap
+  }
+
+  /**
+   * Ingests a raw socket read chunk through bounded AACP frame reassembly and processes every
+   * complete logical AACP frame sequentially, resolving earbud identity immutably at reception time.
+   */
+  fun handleIncomingChunk(
+    chunk: ByteArray,
+    monotonicNs: Long,
+    rawPacketIndex: Long
+  ): List<DispatchedRemoteHidReport> {
+    if (chunk.isEmpty()) return emptyList()
+    val reassembly = frameReassembler.ingestChunk(chunk, monotonicNs, rawPacketIndex)
+    if (reassembly.anomalies.isNotEmpty()) {
+      resyncEventCounter.addAndGet(reassembly.anomalies.size.toLong())
+      reassembly.anomalies.forEach { anomaly ->
+        val errMsg = "Reassembly resync (pkt=#${anomaly.packetIndex}): ${anomaly.reason}"
+        synchronized(firstTenLock) {
+          if (recentErrors.size >= 20) recentErrors.removeFirst()
+          recentErrors.addLast(errMsg)
+        }
+        onLog(errMsg)
+      }
+      if (operatingMode == OperatingMode.DEEP_DIAGNOSTICS) {
+        publishDiagnosticsSnapshot()
+      }
+    }
+    if (reassembly.frames.isEmpty()) return emptyList()
+
+    val dispatched = ArrayList<DispatchedRemoteHidReport>(reassembly.frames.size)
+    for (frame in reassembly.frames) {
+      reassembledFrameCounter.incrementAndGet()
+      if (frame.wasFragmented) fragmentedFrameCounter.incrementAndGet()
+      if (frame.wasCoalesced) coalescedFrameCounter.incrementAndGet()
+      onReassembledFrame?.invoke(frame)
+      dispatched += handleLogicalFrame(frame)
+    }
+    return dispatched
+  }
+
+  /**
+   * Convenience wrapper for single logical packet tests.
+   */
+  fun handleIncomingPacket(
+    packet: ByteArray,
+    monotonicNs: Long,
+    rawPacketIndex: Long = 0L
+  ): List<DispatchedRemoteHidReport> {
+    return handleLogicalFrame(
+      AacpFrameReassembler.ReassembledFrame(
+        bytes = packet,
+        monotonicNs = monotonicNs,
+        firstPacketIndex = rawPacketIndex,
+        lastPacketIndex = rawPacketIndex,
+        wasFragmented = false,
+        wasCoalesced = false
+      )
+    )
+  }
+
+  private fun handleLogicalFrame(frame: AacpFrameReassembler.ReassembledFrame): List<DispatchedRemoteHidReport> {
+    val packet = frame.bytes
+    val monotonicNs = frame.monotonicNs
+    val rawPacketIndex = frame.lastPacketIndex
     if (packet.size < 4) return emptyList()
 
     // Handshake ACK: 01 00 04 00 ...
     if (packet.startsWith(AapProtocolConstants.OPCODE_HANDSHAKE_ACK_PREFIX)) {
-      _diagnosticsSnapshot.value = _diagnosticsSnapshot.value.copy(
-        handshakeAckReceived = true,
-        handshakeAckHex = packet.toHex()
-      )
+      handshakeAckReceived = true
+      handshakeAckHex = packet.toHex()
       if (_state.value == AapSessionState.HANDSHAKE_SENT || _state.value == AapSessionState.SOCKET_OPEN) {
         setState(AapSessionState.HANDSHAKE_ACKED)
       }
+      publishDiagnosticsSnapshot()
       return emptyList()
     }
 
@@ -159,21 +331,23 @@ class AapSession(
       }
       if (detectedPrimary != EarbudSide.UNKNOWN && detectedPrimary != _primarySide.value) {
         _primarySide.value = detectedPrimary
-        val seg = registry.startNewSegment()
-        onLog("AAP primary earbud switched -> ${detectedPrimary.label} (segment=$seg)")
-        onPrimarySideChanged?.invoke(detectedPrimary, seg)
-        // Re-activate devmotion6 stream after primary earbud change (Task 5)
-        registry.findDevmotion6Devices().forEach { dev ->
-          onActivationRequested?.invoke(dev, "Primary earbud change (${detectedPrimary.label})")
-        }
+        primarySwitchCounter.incrementAndGet()
+        // CRITICAL IDENTITY FIX: Invalidate obsolete active DeviceConnect associations immediately
+        // and advance sensor segment; wait for new DeviceConnect before classifying samples.
+        val newSensorSeg = registry.invalidateActiveForPrimarySwitch()
+        val connSeg = registry.currentSegmentId()
+        onLog("AAP primary earbud switched -> ${detectedPrimary.label} (connSeg=$connSeg, sensorSeg=$newSensorSeg; active associations invalidated awaiting DeviceConnect)")
+        onPrimarySideChanged?.invoke(detectedPrimary, connSeg, newSensorSeg)
+        publishDiagnosticsSnapshot()
       }
       return emptyList()
     }
 
     // RemoteHID frame: 04 00 04 00 17 00 ...
     if (RemoteHidDecoder.isRemoteHidAacpFrame(packet)) {
-      return when (val decoded = RemoteHidDecoder.decodeAacpFrame(packet)) {
+      return when (val decoded = RemoteHidDecoder.decodeAacpFrame(packet, rawPacketIndex = rawPacketIndex)) {
         is RemoteHidDecodeResult.Success -> {
+          val out = ArrayList<DispatchedRemoteHidReport>(decoded.subPackets.size)
           for (sub in decoded.subPackets) {
             when (sub.kind) {
               RemoteHidKind.HOST_OR_DEVICE_CONNECT -> {
@@ -181,34 +355,37 @@ class AapSession(
                 if (info != null) {
                   val dev = registry.registerDeviceConnect(info, monotonicNs)
                   onLog(
-                    "DeviceConnect: id=${dev.deviceId} (raw=${dev.rawDeviceId}) " +
+                    "DeviceConnect: id=${dev.deviceId} (raw=${dev.rawDeviceId}, bit6=${dev.rawSideBit}) " +
                       "AccessoryService=${dev.accessoryService ?: dev.serviceName} " +
                       "loc=${dev.locationId} side=${dev.side.label} sideFlag=0x${dev.headerSideFlag.toString(16)} " +
-                      "descLen=${dev.descriptorLength}B maxRpt=${dev.maxReportSize} fmt=${dev.descriptorFormat}"
+                      "descLen=${dev.descriptorLength}B maxRpt=${dev.maxReportSize} fmt=${dev.descriptorFormat} " +
+                      "seg=${dev.segmentId}"
                   )
                   if (dev.descriptorFormat.startsWith("UNKNOWN") ||
                     dev.descriptorFormat.startsWith("BPLIST00_ERROR") ||
                     dev.descriptorFormat.startsWith("XML_PLIST_EMPTY")
                   ) {
-                    val cur = _diagnosticsSnapshot.value
                     val note = "id=${dev.deviceId} fmt=${dev.descriptorFormat} hex=${dev.rawPayloadPreview}"
-                    _diagnosticsSnapshot.value = cur.copy(
-                      unrecognizedDescriptors = (cur.unrecognizedDescriptors + note).takeLast(20)
-                    )
+                    synchronized(firstTenLock) {
+                      if (unrecognizedDescriptors.size >= 20) unrecognizedDescriptors.removeFirst()
+                      unrecognizedDescriptors.addLast(note)
+                    }
                     onLog("Unrecognized DeviceConnect descriptor preserved: $note")
                   }
                   if (_state.value != AapSessionState.STREAMING) {
                     setState(AapSessionState.SENSORS_READY)
                   }
+                  publishDiagnosticsSnapshot()
                   if (dev.isDevmotion6) {
-                    onActivationRequested?.invoke(dev, "DeviceConnect devmotion6 (id=${dev.deviceId})")
+                    onActivationRequested?.invoke(dev, "DeviceConnect devmotion6 (id=${dev.deviceId}, side=${dev.side.label})")
                   }
                 }
               }
 
               RemoteHidKind.DEVICE_DISCONNECT -> {
                 registry.unregisterDevice(sub.deviceId)
-                onLog("DeviceDisconnect: id=${sub.deviceId}")
+                onLog("DeviceDisconnect: id=${sub.deviceId} (active association removed)")
+                publishDiagnosticsSnapshot()
               }
 
               RemoteHidKind.DEVICE_CONFIRM_CONNECT -> {
@@ -217,84 +394,107 @@ class AapSession(
 
               RemoteHidKind.SET_REPORT -> {
                 val respHex = sub.payload.toHex()
-                val cur = _diagnosticsSnapshot.value
-                _diagnosticsSnapshot.value = cur.copy(
-                  setReportResponseCount = cur.setReportResponseCount + 1,
-                  lastSetReportResponseHex = "dev=${sub.deviceId} isResp=${sub.isResponse} status=${sub.statusByte} rptId=${sub.reportId} payload=[$respHex]",
-                  lastSetReportStatusByte = sub.statusByte
-                )
+                setReportResponseCounter.incrementAndGet()
+                lastSetReportResponseHex = "dev=${sub.deviceId} sideFlag=0x${sub.headerSideFlag.toString(16)} isResp=${sub.isResponse} status=${sub.statusByte} rptId=${sub.reportId} payload=[$respHex]"
+                lastSetReportStatusByte = sub.statusByte
                 onLog(
                   "SetReport response: dev=${sub.deviceId} isResp=${sub.isResponse} " +
                     "hasStatus=${sub.hasStatus} status=${sub.statusByte} payload=$respHex"
                 )
+                publishDiagnosticsSnapshot()
               }
 
               RemoteHidKind.GET_REPORT -> {
                 val respHex = sub.payload.toHex()
                 val parsedInterval = extractGetReportIntervalUs(sub.payload)
-                val cur = _diagnosticsSnapshot.value
-                _diagnosticsSnapshot.value = cur.copy(
-                  getReportResponseCount = cur.getReportResponseCount + 1,
-                  lastGetReportResponseHex = "dev=${sub.deviceId} isResp=${sub.isResponse} status=${sub.statusByte} rptId=${sub.reportId} payload=[$respHex]",
-                  lastGetReportVerifiedIntervalUs = parsedInterval ?: cur.lastGetReportVerifiedIntervalUs
-                )
+                getReportResponseCounter.incrementAndGet()
+                lastGetReportResponseHex = "dev=${sub.deviceId} isResp=${sub.isResponse} status=${sub.statusByte} rptId=${sub.reportId} payload=[$respHex]"
+                if (parsedInterval != null) {
+                  lastGetReportVerifiedIntervalUs = parsedInterval
+                }
                 onLog(
                   "GetReport response: dev=${sub.deviceId} isResp=${sub.isResponse} " +
                     "status=${sub.statusByte} parsedIntervalUs=$parsedInterval payload=$respHex"
                 )
+                publishDiagnosticsSnapshot()
               }
 
               RemoteHidKind.INPUT_REPORT -> {
                 val seq = inputSeqCounter.incrementAndGet()
-                val cur = _diagnosticsSnapshot.value
-                val firstTen = if (cur.firstTenRawInputReports.size < 10) {
-                  val entry = RawInputReportDiagnostic(
-                    sequenceIndex = seq,
-                    monotonicNs = monotonicNs,
-                    deviceId = sub.deviceId,
-                    rawDeviceId = sub.rawDeviceId,
-                    sideLabel = sub.sideFromDeviceIdBit.label,
-                    hasTimestamp = sub.hasTimestamp,
-                    reportId = sub.reportId,
-                    payloadLength = sub.payload.size,
-                    payloadHex = sub.payload.toHex(),
-                    outcome = "RECEIVED"
-                  )
-                  cur.firstTenRawInputReports + entry
-                } else {
-                  cur.firstTenRawInputReports
-                }
-                _diagnosticsSnapshot.value = cur.copy(
-                  totalInputReportsReceived = cur.totalInputReportsReceived + 1,
-                  firstTenRawInputReports = firstTen
-                )
+                totalInputReports.incrementAndGet()
+
+                // Resolve earbud identity IMMUTABLY at reception time before dispatching downstream
+                val resolved = EarbudIdentityResolver.resolveAtReception(registry, sub)
+                val connSeg = registry.currentSegmentId()
+                val sensorSeg = registry.currentSensorSegmentId()
+
                 if (seq <= 10L) {
+                  val hexStr = sub.payload.toHex()
+                  synchronized(firstTenLock) {
+                    if (firstTenReports.size < 10) {
+                      firstTenReports += RawInputReportDiagnostic(
+                        sequenceIndex = seq,
+                        monotonicNs = monotonicNs,
+                        rawPacketIndex = sub.rawPacketIndex,
+                        subPacketIndex = sub.subPacketIndex,
+                        deviceId = sub.deviceId,
+                        rawDeviceId = sub.rawDeviceId,
+                        rawSideBit = sub.rawSideBit,
+                        headerSideFlag = sub.headerSideFlag,
+                        sideLabel = resolved.side.label,
+                        identitySource = resolved.source.label,
+                        hasTimestamp = sub.hasTimestamp,
+                        reportId = sub.reportId,
+                        payloadLength = sub.payload.size,
+                        payloadHex = hexStr,
+                        outcome = "RECEIVED"
+                      )
+                    }
+                  }
                   onLog(
-                    "InputReport #$seq: devId=${sub.deviceId} (raw=${sub.rawDeviceId}) " +
-                      "side=${sub.sideFromDeviceIdBit.label} hasTs=${sub.hasTimestamp} " +
-                      "rptId=${sub.reportId} len=${sub.payload.size}B hex=${sub.payload.take(24).joinToString(" ") { "%02X".format(it) }}"
+                    "InputReport #$seq: pkt=#${sub.rawPacketIndex}.${sub.subPacketIndex} devId=${sub.deviceId} " +
+                      "(raw=${sub.rawDeviceId}, bit6=${sub.rawSideBit}, sideFlag=0x${sub.headerSideFlag.toString(16)}) " +
+                      "resolved=${resolved.side.label} (${resolved.source.name}) len=${sub.payload.size}B"
                   )
                 }
+
                 if (_state.value != AapSessionState.STREAMING) {
                   setState(AapSessionState.STREAMING)
                 }
+
+                out += DispatchedRemoteHidReport(
+                  subPacket = sub,
+                  activeDevice = resolved.activeDevice,
+                  resolvedSide = resolved.side,
+                  identitySource = resolved.source,
+                  connectionSegmentId = connSeg,
+                  sensorSegmentId = sensorSeg,
+                  sensorId = resolved.sensorId,
+                  arrivalMonotonicNs = monotonicNs,
+                  wasReassembledFragment = frame.wasFragmented,
+                  wasCoalescedFrame = frame.wasCoalesced
+                )
               }
 
               else -> Unit
             }
           }
-          decoded.subPackets
+          out
         }
 
         is RemoteHidDecodeResult.Malformed -> {
-          _decoderErrors.value = _decoderErrors.value + 1
-          val cur = _diagnosticsSnapshot.value
-          val errMsg = "${decoded.reason} (rawLen=${decoded.rawLength})"
-          _diagnosticsSnapshot.value = cur.copy(
-            rejectedInputReports = cur.rejectedInputReports + 1,
-            recentDecoderErrors = (cur.recentDecoderErrors + errMsg).takeLast(20)
-          )
-          onLog("RemoteHID decode error: $errMsg")
+          val errs = decoderErrorCounter.incrementAndGet()
+          rejectedInputReports.incrementAndGet()
+          val errMsg = "pkt=#$rawPacketIndex: ${decoded.reason} (rawLen=${decoded.rawLength})"
+          synchronized(firstTenLock) {
+            if (recentErrors.size >= 20) recentErrors.removeFirst()
+            recentErrors.addLast(errMsg)
+          }
+          if (operatingMode == OperatingMode.DEEP_DIAGNOSTICS) {
+            _decoderErrors.value = errs
+            publishDiagnosticsSnapshot()
+            onLog("RemoteHID decode error: $errMsg")
+          }
           emptyList()
         }
       }
@@ -303,7 +503,6 @@ class AapSession(
   }
 
   private fun extractGetReportIntervalUs(payload: ByteArray): Int? {
-    // GetReport response formats: [reportType, reportId, u32 LE interval] (6B) or [reportId, u32 LE interval] (5B) or [u32 LE interval] (4B)
     return when {
       payload.size >= 6 -> ByteBuffer.wrap(payload, 2, 4).order(ByteOrder.LITTLE_ENDIAN).int
       payload.size == 5 -> ByteBuffer.wrap(payload, 1, 4).order(ByteOrder.LITTLE_ENDIAN).int

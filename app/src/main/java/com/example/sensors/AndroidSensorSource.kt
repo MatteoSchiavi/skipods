@@ -5,7 +5,6 @@ import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
-import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.SystemClock
@@ -23,6 +22,8 @@ import java.util.concurrent.atomic.AtomicLong
  * - Preserves original SensorEvent.timestamp (ns) and SensorEvent.values (all components).
  * - Records callback arrival SystemClock.elapsedRealtimeNanos() separately.
  * - Supports hardware FIFO batching via maxReportLatencyUs and explicit flush().
+ * - Uses O(1) circular trackers without per-sample sorting and forwards samples directly to an
+ *   overflow-checked recorder sink when registered.
  * - Completely independent from AirPods Bluetooth availability.
  */
 class AndroidSensorSource(
@@ -49,9 +50,19 @@ class AndroidSensorSource(
   private val _streamStats = MutableStateFlow<Map<Int, StreamHealthStats>>(emptyMap())
   val streamStats: StateFlow<Map<Int, StreamHealthStats>> = _streamStats.asStateFlow()
 
+  val uiSampleDrops = AtomicLong(0)
+  val totalPhoneSamplesDispatched = AtomicLong(0)
+
+  @Volatile
+  var onSampleForRecorder: ((AndroidSensorSample, Long) -> Unit)? = null
+
+  @Volatile
+  var onSampleForUi: ((AndroidSensorSample) -> Unit)? = null
+
   private val trackers = ConcurrentHashMap<Int, RateTracker>()
   private val lastAccuracy = ConcurrentHashMap<Int, Int>()
   private val activeSensors = ConcurrentHashMap<Int, Sensor>()
+  private val perSensorIndex = ConcurrentHashMap<Int, AtomicLong>()
   private var activeConfig: SamplingConfig = SamplingConfig()
   private var sensorThread: HandlerThread? = null
   private var sensorHandler: Handler? = null
@@ -140,6 +151,9 @@ class AndroidSensorSource(
     activeConfig = config
     trackers.clear()
     activeSensors.clear()
+    perSensorIndex.clear()
+    uiSampleDrops.set(0)
+    totalPhoneSamplesDispatched.set(0)
     startMonotonicNs = SystemClock.elapsedRealtimeNanos()
 
     val thread = HandlerThread("ApexSensorThread").apply { start() }
@@ -155,6 +169,7 @@ class AndroidSensorSource(
       val requestedPeriodUs = (1_000_000 / requestedHz).coerceAtLeast(sensor.minDelay.coerceAtLeast(0))
       trackers[type] = RateTracker(AndroidSensorDescriptor.csvFileNameForType(type) ?: "sensor_$type", requestedHz.toDouble())
       activeSensors[type] = sensor
+      perSensorIndex[type] = AtomicLong(0)
       sensorManager.registerListener(this, sensor, requestedPeriodUs, maxLatencyUs, handler)
     }
 
@@ -184,19 +199,30 @@ class AndroidSensorSource(
     val arrivalNs = SystemClock.elapsedRealtimeNanos()
     val eventTsNs = event.timestamp
     val valuesCopy = event.values.copyOf()
+    val sensorType = event.sensor.type
     val sample = AndroidSensorSample(
-      sensorType = event.sensor.type,
+      sensorType = sensorType,
       accuracy = event.accuracy,
       eventTimestampNs = eventTsNs,
       arrivalElapsedNs = arrivalNs,
       values = valuesCopy
     )
-    lastAccuracy[event.sensor.type] = event.accuracy
-    trackers[event.sensor.type]?.record(eventTsNs)
-    _samples.tryEmit(sample)
+    lastAccuracy[sensorType] = event.accuracy
+    trackers[sensorType]?.record(eventTsNs)
+    val idx = perSensorIndex.getOrPut(sensorType) { AtomicLong(0) }.incrementAndGet()
+    totalPhoneSamplesDispatched.incrementAndGet()
+
+    // Dedicated recorder path (overflow-checked inside SessionRecorder)
+    onSampleForRecorder?.invoke(sample, idx)
+
+    // UI/calibration stream (checked tryEmit)
+    if (!_samples.tryEmit(sample)) {
+      uiSampleDrops.incrementAndGet()
+    }
+    onSampleForUi?.invoke(sample)
 
     val currentMap = _latestByType.value.toMutableMap()
-    currentMap[event.sensor.type] = sample
+    currentMap[sensorType] = sample
     _latestByType.value = currentMap
   }
 
@@ -224,75 +250,24 @@ internal class RateTracker(
   private val streamName: String,
   private val requestedHz: Double
 ) {
-  private val count = AtomicLong(0)
-  private var lastTsNs: Long = -1L
-  private var firstTsNs: Long = -1L
-  private var duplicateCount: Long = 0L
-  private var gapCount: Long = 0L
-  private var longestGapMs: Double = 0.0
-  private var intervalSumMs: Double = 0.0
-  private val intervalWindow = ArrayDeque<Double>(512)
+  private val expectedMs = if (requestedHz > 0.0) 1000.0 / requestedHz else 10.0
+  private val tracker = CircularIntervalTracker(capacity = 512, expectedIntervalMs = expectedMs)
 
-  @Synchronized
-  fun record(tsNs: Long) {
-    val c = count.incrementAndGet()
-    if (firstTsNs < 0L) firstTsNs = tsNs
-    if (lastTsNs >= 0L) {
-      if (tsNs == lastTsNs) {
-        duplicateCount++
-      } else if (tsNs > lastTsNs) {
-        val dtMs = (tsNs - lastTsNs) / 1_000_000.0
-        intervalSumMs += dtMs
-        if (intervalWindow.size >= 512) intervalWindow.removeFirst()
-        intervalWindow.addLast(dtMs)
-        val expectedMs = if (requestedHz > 0.0) 1000.0 / requestedHz else 20.0
-        if (dtMs > expectedMs * 3.0 && dtMs > 50.0) {
-          gapCount++
-          if (dtMs > longestGapMs) longestGapMs = dtMs
-        }
-      }
-    }
-    lastTsNs = tsNs
-  }
+  fun reset() = tracker.reset()
+  fun record(tsNs: Long) = tracker.record(tsNs)
+  fun actualHz(@Suppress("UNUSED_PARAMETER") fallbackStartNs: Long): Double = tracker.currentActualHz()
 
-  @Synchronized
-  fun actualHz(fallbackStartNs: Long): Double {
-    val n = count.get()
-    if (n < 2) return 0.0
-    val spanNs = (lastTsNs - firstTsNs).takeIf { it > 0L } ?: return 0.0
-    return (n - 1) * 1_000_000_000.0 / spanNs
-  }
-
-  @Synchronized
-  fun snapshot(isAvailable: Boolean, isActive: Boolean, uptimeMs: Long): StreamHealthStats {
-    val n = count.get()
-    val sorted = intervalWindow.sorted()
-    val meanMs = if (n > 1) intervalSumMs / (n - 1) else 0.0
-    val medianMs = if (sorted.isNotEmpty()) sorted[sorted.size / 2] else 0.0
-    val expectedMs = if (requestedHz > 0.0) 1000.0 / requestedHz else medianMs
-    val jitters = sorted.map { kotlin.math.abs(it - expectedMs) }.sorted()
-    val p95 = if (jitters.isNotEmpty()) jitters[((jitters.size - 1) * 0.95).toInt()] else 0.0
-    val p99 = if (jitters.isNotEmpty()) jitters[((jitters.size - 1) * 0.99).toInt()] else 0.0
-    val hz = actualHz(0L)
-    val expectedSamples = if (uptimeMs > 0 && requestedHz > 0) ((uptimeMs / 1000.0) * requestedHz).toLong() else n
-    val missing = (expectedSamples - n).coerceAtLeast(0L)
-    return StreamHealthStats(
-      streamName = streamName,
-      isAvailable = isAvailable,
-      isActive = isActive,
-      requestedHz = requestedHz,
-      actualHz = hz,
-      sampleCount = n,
-      meanIntervalMs = meanMs,
-      medianIntervalMs = medianMs,
-      p95JitterMs = p95,
-      p99JitterMs = p99,
-      missingEstimate = missing,
-      duplicateCount = duplicateCount,
-      dataGapCount = gapCount,
-      longestGapMs = longestGapMs,
-      packetErrors = 0L,
-      uptimeMs = uptimeMs
-    )
-  }
+  fun snapshot(
+    isAvailable: Boolean,
+    isActive: Boolean,
+    uptimeMs: Long,
+    packetErrors: Long = 0L
+  ): StreamHealthStats = tracker.snapshotHealth(
+    streamName = streamName,
+    requestedHz = requestedHz,
+    isAvailable = isAvailable,
+    isActive = isActive,
+    uptimeMs = uptimeMs,
+    packetErrors = packetErrors
+  )
 }

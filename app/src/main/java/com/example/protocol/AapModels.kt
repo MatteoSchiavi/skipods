@@ -6,7 +6,7 @@ enum class EarbudSide(val code: Int, val label: String) {
   UNKNOWN(0, "UNKNOWN");
 
   companion object {
-    /** MousePods: LocationID 1 = Right, LocationID 2 = Left */
+    /** MousePods verified mapping: LocationID 1 = Right, LocationID 2 = Left */
     fun fromLocationId(locationId: Int?): EarbudSide =
       when (locationId) {
         1 -> RIGHT
@@ -14,14 +14,20 @@ enum class EarbudSide(val code: Int, val label: String) {
         else -> UNKNOWN
       }
 
-    /** RemoteHID body offset 3 side bit: host writes 2 * (side & 1) */
-    fun fromRemoteHidSideFlag(sideFlag: Int): EarbudSide =
-      when (sideFlag and 0x03) {
-        0 -> RIGHT
-        1, 2 -> LEFT
-        else -> UNKNOWN
-      }
+    /**
+     * Header side flags (body offset 3) are preserved for research but are NOT conclusive
+     * physical earbud identity (hardware captures show SideFlag=0x0 for both RIGHT and LEFT).
+     */
+    fun fromRemoteHidSideFlag(@Suppress("UNUSED_PARAMETER") sideFlag: Int): EarbudSide = UNKNOWN
   }
+}
+
+enum class EarbudIdentitySource(val label: String) {
+  DEVICE_CONNECT_LOCATION_ID("Active DeviceConnect LocationID"),
+  SERIAL_HASH_MATCH("Serial hash matched historical LocationID"),
+  AMBIGUOUS_PRE_DEVICE_CONNECT("Awaiting DeviceConnect in current segment"),
+  AMBIGUOUS_CLEAR_SIDE_BIT("Bit 6 clear without active descriptor"),
+  UNRESOLVED("Unresolved")
 }
 
 enum class RemoteHidKind(val code: Int) {
@@ -93,6 +99,7 @@ object AapProtocolConstants {
 data class VirtualHidDevice(
   val deviceId: Int,
   val rawDeviceId: Int,
+  val rawSideBit: Int,
   val side: EarbudSide,
   val locationId: Int?,
   val serviceName: String,
@@ -104,9 +111,11 @@ data class VirtualHidDevice(
   val serialHash: String?,
   val headerSideFlag: Int,
   val reportDescriptorBytes: ByteArray,
+  val parsedDescriptor: ParsedHidDescriptor?,
   val descriptorFormat: String,
   val rawPayloadPreview: String,
-  val segmentId: Int,
+  val connectionSegmentId: Int,
+  val segmentId: Int, // sensorSegmentId
   val announcedAtMonotonicNs: Long
 ) {
   val descriptorLength: Int get() = reportDescriptorBytes.size
@@ -137,15 +146,20 @@ data class VirtualHidDevice(
   override fun equals(other: Any?): Boolean {
     if (this === other) return true
     if (other !is VirtualHidDevice) return false
-    return deviceId == other.deviceId && segmentId == other.segmentId && serviceName == other.serviceName
+    return deviceId == other.deviceId &&
+      segmentId == other.segmentId &&
+      connectionSegmentId == other.connectionSegmentId &&
+      serviceName == other.serviceName
   }
 
-  override fun hashCode(): Int = 31 * (31 * deviceId + segmentId) + serviceName.hashCode()
+  override fun hashCode(): Int =
+    31 * (31 * (31 * deviceId + segmentId) + connectionSegmentId) + serviceName.hashCode()
 }
 
 data class RemoteHidSubPacket(
   val deviceId: Int,
   val rawDeviceId: Int,
+  val rawSideBit: Int,
   val sideFromDeviceIdBit: EarbudSide,
   val sideFromHeaderFlag: EarbudSide,
   val headerSideFlag: Int,
@@ -159,16 +173,40 @@ data class RemoteHidSubPacket(
   val deviceTimestampRaw: Long?,
   val payload: ByteArray,
   val generationCounter: Int,
-  val transportVersion: Int
+  val transportVersion: Int,
+  val rawPacketIndex: Long = 0L,
+  val subPacketIndex: Int = 0
 ) {
   override fun equals(other: Any?): Boolean {
     if (this === other) return true
     if (other !is RemoteHidSubPacket) return false
-    return deviceId == other.deviceId && kind == other.kind && payload.contentEquals(other.payload)
+    return deviceId == other.deviceId &&
+      subPacketIndex == other.subPacketIndex &&
+      rawPacketIndex == other.rawPacketIndex &&
+      kind == other.kind &&
+      payload.contentEquals(other.payload)
   }
 
-  override fun hashCode(): Int = 31 * (31 * deviceId + kind.hashCode()) + payload.contentHashCode()
+  override fun hashCode(): Int =
+    31 * (31 * (31 * deviceId + subPacketIndex) + kind.hashCode()) + payload.contentHashCode()
 }
+
+/**
+ * Immutable reception-time resolved event carrying the verified active device and physical earbud
+ * identity resolved before any subsequent primary-switch mutation can alter the active registry.
+ */
+data class DispatchedRemoteHidReport(
+  val subPacket: RemoteHidSubPacket,
+  val activeDevice: VirtualHidDevice?,
+  val resolvedSide: EarbudSide,
+  val identitySource: EarbudIdentitySource,
+  val connectionSegmentId: Int,
+  val sensorSegmentId: Int,
+  val sensorId: String,
+  val arrivalMonotonicNs: Long,
+  val wasReassembledFragment: Boolean = false,
+  val wasCoalescedFrame: Boolean = false
+)
 
 data class BatteryNotification(
   val leftPercent: Int?,
@@ -182,9 +220,14 @@ data class BatteryNotification(
 data class RawInputReportDiagnostic(
   val sequenceIndex: Long,
   val monotonicNs: Long,
+  val rawPacketIndex: Long,
+  val subPacketIndex: Int,
   val deviceId: Int,
   val rawDeviceId: Int,
+  val rawSideBit: Int,
+  val headerSideFlag: Int,
   val sideLabel: String,
+  val identitySource: String,
   val hasTimestamp: Boolean,
   val reportId: Int?,
   val payloadLength: Int,
@@ -228,8 +271,14 @@ data class AapDiagnosticsSnapshot(
   val rejectedInputReports: Long = 0,
   val decodedUnchangedInputReports: Long = 0,
   val decodedPropagatedInputReports: Long = 0,
+  val reassembledAacpFrames: Long = 0,
+  val fragmentedAacpFrames: Long = 0,
+  val coalescedAacpFrames: Long = 0,
+  val reassemblyResyncEvents: Long = 0,
+  val primarySwitchCount: Long = 0,
+  val connectionSegmentId: Int = 1,
+  val sensorSegmentId: Int = 1,
   val firstTenRawInputReports: List<RawInputReportDiagnostic> = emptyList(),
   val unrecognizedDescriptors: List<String> = emptyList(),
   val recentDecoderErrors: List<String> = emptyList()
 )
-

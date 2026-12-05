@@ -3,30 +3,48 @@ package com.example.sensors
 import android.os.SystemClock
 import com.example.bluetooth.AirPodsConnectionManager
 import com.example.bluetooth.TransportConnectionState
-import com.example.protocol.EarbudIdentityResolver
+import com.example.protocol.DispatchedRemoteHidReport
 import com.example.protocol.EarbudSide
+import com.example.protocol.InputReportOutcome
 import com.example.protocol.RemoteHidKind
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.abs
 
 /**
- * Coordinates independent Left/Right AirPods RemoteHID streams alongside AndroidSensorSource.
- * Supports partial acquisition resilience (0, 1, or 2 earbuds) and never presents primary-earbud
- * switching as simultaneous dual-earbud acquisition.
+ * Coordinates independent Left, Right, and Identity-Unknown AirPods RemoteHID streams alongside
+ * AndroidSensorSource.
+ *
+ * Key invariants:
+ * - Zero unchecked tryEmit() calls: scientific recorder sinks use checked bounded channels separate
+ *   from UI telemetry channels.
+ * - Uses reception-time resolved EarbudSide from DispatchedRemoteHidReport; never routes UNKNOWN to RIGHT.
+ * - Uses per-source lastSampleArrivalNs and configurable freshnessTimeoutMs to transition active
+ *   streams to STREAM_STALE without leaving disconnected/switched earbuds marked active.
+ * - Declares DUAL_VERIFIED only after overlapping independent motion streams are verified.
  */
 class DualSensorCoordinator(
   private val connectionManager: AirPodsConnectionManager,
-  val androidSensorSource: AndroidSensorSource
+  val androidSensorSource: AndroidSensorSource,
+  private val monoClockNs: () -> Long = { SystemClock.elapsedRealtimeNanos() },
+  private val utcClockMs: () -> Long = { System.currentTimeMillis() }
 ) {
+  companion object {
+    const val DEFAULT_FRESHNESS_TIMEOUT_MS = 2000L
+    const val UI_TELEMETRY_CHANNEL_CAPACITY = 512
+  }
+
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
   private val _leftFused = MutableStateFlow<AirPodsFusedSample?>(null)
@@ -35,11 +53,23 @@ class DualSensorCoordinator(
   private val _rightFused = MutableStateFlow<AirPodsFusedSample?>(null)
   val rightFused: StateFlow<AirPodsFusedSample?> = _rightFused.asStateFlow()
 
-  private val _leftStatus = MutableStateFlow(EarbudConnectionStatus.DISCONNECTED)
-  val leftStatus: StateFlow<EarbudConnectionStatus> = _leftStatus.asStateFlow()
+  private val _unknownFused = MutableStateFlow<AirPodsFusedSample?>(null)
+  val unknownFused: StateFlow<AirPodsFusedSample?> = _unknownFused.asStateFlow()
 
-  private val _rightStatus = MutableStateFlow(EarbudConnectionStatus.DISCONNECTED)
-  val rightStatus: StateFlow<EarbudConnectionStatus> = _rightStatus.asStateFlow()
+  private val _latestRawAccel = MutableStateFlow<AirPodsRawSample?>(null)
+  val latestRawAccel: StateFlow<AirPodsRawSample?> = _latestRawAccel.asStateFlow()
+
+  private val _latestRawGyro = MutableStateFlow<AirPodsRawSample?>(null)
+  val latestRawGyro: StateFlow<AirPodsRawSample?> = _latestRawGyro.asStateFlow()
+
+  private val _leftStatus = MutableStateFlow(StreamSourceState.DISCONNECTED)
+  val leftStatus: StateFlow<StreamSourceState> = _leftStatus.asStateFlow()
+
+  private val _rightStatus = MutableStateFlow(StreamSourceState.DISCONNECTED)
+  val rightStatus: StateFlow<StreamSourceState> = _rightStatus.asStateFlow()
+
+  private val _unknownStatus = MutableStateFlow(StreamSourceState.DISCONNECTED)
+  val unknownStatus: StateFlow<StreamSourceState> = _unknownStatus.asStateFlow()
 
   private val _leftStats = MutableStateFlow(StreamHealthStats("imu_left_fused"))
   val leftStats: StateFlow<StreamHealthStats> = _leftStats.asStateFlow()
@@ -47,146 +77,472 @@ class DualSensorCoordinator(
   private val _rightStats = MutableStateFlow(StreamHealthStats("imu_right_fused"))
   val rightStats: StateFlow<StreamHealthStats> = _rightStats.asStateFlow()
 
-  private val _fusedSamples = MutableSharedFlow<AirPodsFusedSample>(extraBufferCapacity = 512)
-  val fusedSamples: SharedFlow<AirPodsFusedSample> = _fusedSamples.asSharedFlow()
+  private val _unknownStats = MutableStateFlow(StreamHealthStats("imu_unknown_fused"))
+  val unknownStats: StateFlow<StreamHealthStats> = _unknownStats.asStateFlow()
 
-  private val _rawSamples = MutableSharedFlow<AirPodsRawSample>(extraBufferCapacity = 512)
-  val rawSamples: SharedFlow<AirPodsRawSample> = _rawSamples.asSharedFlow()
+  private val _rawAccelStats = MutableStateFlow(StreamHealthStats("imu_raw_accel"))
+  val rawAccelStats: StateFlow<StreamHealthStats> = _rawAccelStats.asStateFlow()
 
-  private val leftSampleCounter = AtomicLong(0)
-  private val rightSampleCounter = AtomicLong(0)
-  private val leftTracker = RateTracker("imu_left_fused", 100.0)
-  private val rightTracker = RateTracker("imu_right_fused", 100.0)
+  private val _rawGyroStats = MutableStateFlow(StreamHealthStats("imu_raw_gyro"))
+  val rawGyroStats: StateFlow<StreamHealthStats> = _rawGyroStats.asStateFlow()
+
+  private val _freshnessTimeoutMs = MutableStateFlow(DEFAULT_FRESHNESS_TIMEOUT_MS)
+  val freshnessTimeoutMs: StateFlow<Long> = _freshnessTimeoutMs.asStateFlow()
+
+  private val _dualIndependenceNote = MutableStateFlow("Not verified")
+  val dualIndependenceNote: StateFlow<String> = _dualIndependenceNote.asStateFlow()
+
+  /** Bounded UI-only telemetry channels (never drop silently; recorder uses separate sink!). */
+  private val _uiFusedChannel = Channel<AirPodsFusedSample>(UI_TELEMETRY_CHANNEL_CAPACITY)
+  val uiFusedFlow: Flow<AirPodsFusedSample> = _uiFusedChannel.receiveAsFlow()
+
+  private val _uiRawChannel = Channel<AirPodsRawSample>(UI_TELEMETRY_CHANNEL_CAPACITY)
+  val uiRawFlow: Flow<AirPodsRawSample> = _uiRawChannel.receiveAsFlow()
+
+  /** Reliable direct sinks wired by SessionRecorder (independent of UI telemetry). */
+  @Volatile var onFusedForRecorder: ((AirPodsFusedSample) -> Unit)? = null
+  @Volatile var onRawForRecorder: ((AirPodsRawSample) -> Unit)? = null
+
+  /** Separate historical sample counters (never used by themselves to claim active or dual mode). */
+  val leftHistoricalCount = AtomicLong(0)
+  val rightHistoricalCount = AtomicLong(0)
+  val unknownHistoricalCount = AtomicLong(0)
+  val rawAccelHistoricalCount = AtomicLong(0)
+  val rawGyroHistoricalCount = AtomicLong(0)
+
+  private val leftTracker = CircularIntervalTracker(512, 10.0)
+  private val rightTracker = CircularIntervalTracker(512, 10.0)
+  private val unknownTracker = CircularIntervalTracker(512, 10.0)
+  private val rawAccelTracker = CircularIntervalTracker(512, 10.0)
+  private val rawGyroTracker = CircularIntervalTracker(512, 10.0)
+
+  @Volatile private var lastLeftArrivalNs = 0L
+  @Volatile private var lastRightArrivalNs = 0L
+  @Volatile private var lastUnknownArrivalNs = 0L
+  @Volatile private var lastLeftSensorSeg = -1
+  @Volatile private var lastRightSensorSeg = -1
+  @Volatile private var requestedLeftInSeg = -1
+  @Volatile private var requestedRightInSeg = -1
+  @Volatile private var dualPhysicalVerified = false
+
+  @Volatile private var latestLeftForUi: AirPodsFusedSample? = null
+  @Volatile private var latestRightForUi: AirPodsFusedSample? = null
+  @Volatile private var latestUnknownForUi: AirPodsFusedSample? = null
+  @Volatile private var latestRawAccelForUi: AirPodsRawSample? = null
+  @Volatile private var latestRawGyroForUi: AirPodsRawSample? = null
+
+  // Track recent overlapping Left vs Right differences for controlled physical independence verification
+  private var overlapPairCount = 0
+  private var overlapDiffAccum = 0.0
+  private var lastOverlapCheckNs = 0L
 
   @Volatile
   var activeSessionId: String = "unassigned"
 
   init {
+    connectionManager.onReportDispatched = { report ->
+      processDispatchedReport(report)
+    }
+
+    connectionManager.onStreamRequested = { side, _ ->
+      val curSeg = connectionManager.deviceRegistry.currentSensorSegmentId()
+      when (side) {
+        EarbudSide.LEFT -> requestedLeftInSeg = curSeg
+        EarbudSide.RIGHT -> requestedRightInSeg = curSeg
+        EarbudSide.UNKNOWN -> {
+          requestedLeftInSeg = curSeg
+          requestedRightInSeg = curSeg
+        }
+      }
+      refreshStatuses(monoClockNs())
+    }
+
+    connectionManager.aapSession.onPrimarySideChanged = { _, _, _ ->
+      dualPhysicalVerified = false
+      overlapPairCount = 0
+      overlapDiffAccum = 0.0
+      refreshStatuses(monoClockNs())
+    }
+
+    // 1 Hz stats snapshot + stale freshness watchdog
     scope.launch {
-      connectionManager.subPackets.collect { (sub, arrivalNs) ->
-        if (sub.kind != RemoteHidKind.INPUT_REPORT) return@collect
-        val dev = connectionManager.deviceRegistry.resolveDevice(sub.deviceId, sub.sideFromDeviceIdBit)
-        val effectiveSide = EarbudIdentityResolver.resolveEffectiveSide(
-          device = dev,
-          subPacket = sub,
-          aapPrimarySide = connectionManager.aapSession.primarySide.value
+      while (isActive) {
+        val now = monoClockNs()
+        refreshStatuses(now)
+        publishStatsAndLatestUi(now)
+        delay(500L)
+      }
+    }
+  }
+
+  fun setFreshnessTimeoutMs(ms: Long) {
+    _freshnessTimeoutMs.value = ms.coerceIn(500L, 15_000L)
+    refreshStatuses(monoClockNs())
+  }
+
+  fun resetPhysicalIndependenceVerification() {
+    dualPhysicalVerified = false
+    overlapPairCount = 0
+    overlapDiffAccum = 0.0
+    _dualIndependenceNote.value = "Reset — run controlled H3/H4/H5 movement test with both active"
+    refreshStatuses(monoClockNs())
+  }
+
+  fun markDualIndependenceVerifiedIfOverlapping(): Boolean {
+    val now = monoClockNs()
+    val timeoutNs = _freshnessTimeoutMs.value * 1_000_000L
+    val leftFresh = lastLeftArrivalNs > 0L && (now - lastLeftArrivalNs) <= timeoutNs
+    val rightFresh = lastRightArrivalNs > 0L && (now - lastRightArrivalNs) <= timeoutNs
+    return if (leftFresh && rightFresh && overlapPairCount >= 10 && (overlapDiffAccum / overlapPairCount) > 1.5) {
+      dualPhysicalVerified = true
+      _dualIndependenceNote.value = "VERIFIED ($overlapPairCount overlapping pairs, meanDelta=${"%.2f".format(overlapDiffAccum / overlapPairCount)})"
+      refreshStatuses(now)
+      true
+    } else {
+      _dualIndependenceNote.value = "Not verified (L_fresh=$leftFresh, R_fresh=$rightFresh, pairs=$overlapPairCount)"
+      false
+    }
+  }
+
+  fun processDispatchedReport(report: DispatchedRemoteHidReport) {
+    val sub = report.subPacket
+    if (sub.kind != RemoteHidKind.INPUT_REPORT) return
+
+    val arrivalNs = report.arrivalMonotonicNs
+    val utcMs = utcClockMs()
+    val side = report.resolvedSide
+    val dev = report.activeDevice
+    val segId = report.sensorSegmentId
+    val connSegId = report.connectionSegmentId
+    val metrics = connectionManager.pipelineMetrics
+
+    when {
+      dev != null && !dev.isDevmotion6 && !dev.isRawAccel && !dev.isRawGyro -> {
+        metrics.parserErrors.incrementAndGet()
+        connectionManager.aapSession.recordInputReportOutcome(
+          InputReportOutcome.REJECTED,
+          "Non-IMU service '${dev.accessoryService ?: dev.serviceName}' (wireId=${sub.deviceId}, len=${sub.payload.size})"
         )
-        val utcMs = System.currentTimeMillis()
-        val sensorId = dev?.serialHash ?: "ap3_${effectiveSide.label}_${sub.rawDeviceId}"
-        val segId = dev?.segmentId ?: connectionManager.deviceRegistry.currentSegmentId()
+      }
 
-        when {
-          dev != null && !dev.isDevmotion6 && !dev.isRawAccel && !dev.isRawGyro -> {
-            connectionManager.aapSession.recordInputReportOutcome(
-              com.example.protocol.InputReportOutcome.REJECTED,
-              "Non-IMU service '${dev.accessoryService ?: dev.serviceName}' (devId=${sub.deviceId}, len=${sub.payload.size})"
-            )
-          }
+      dev == null || dev.isDevmotion6 -> {
+        val sampleIndex = when (side) {
+          EarbudSide.LEFT -> leftHistoricalCount.incrementAndGet()
+          EarbudSide.RIGHT -> rightHistoricalCount.incrementAndGet()
+          EarbudSide.UNKNOWN -> unknownHistoricalCount.incrementAndGet()
+        }
+        val decoded = FusedMotionDecoder.decode(
+          payload = sub.payload,
+          sessionId = activeSessionId,
+          sensorId = report.sensorId,
+          earbudSide = side,
+          identitySource = report.identitySource,
+          connectionSegmentId = connSegId,
+          segmentId = segId,
+          sampleIndex = sampleIndex,
+          subPacketTimestampRaw = sub.deviceTimestampRaw,
+          hostMonotonicNs = arrivalNs,
+          hostUtcMs = utcMs,
+          rawPacketIndex = sub.rawPacketIndex,
+          subPacketIndex = sub.subPacketIndex,
+          generationCounter = sub.generationCounter,
+          wireDeviceId = sub.deviceId,
+          rawSideBit = sub.rawSideBit,
+          headerSideFlag = sub.headerSideFlag
+        )
 
-          dev == null || dev.isDevmotion6 -> {
-            val idx = if (effectiveSide == EarbudSide.LEFT) {
-              leftSampleCounter.incrementAndGet()
-            } else {
-              rightSampleCounter.incrementAndGet()
-            }
-            val decoded = FusedMotionDecoder.decode(
-              payload = sub.payload,
-              sessionId = activeSessionId,
-              sensorId = sensorId,
-              earbudSide = effectiveSide,
-              segmentId = segId,
-              sampleIndex = idx,
-              subPacketTimestampRaw = sub.deviceTimestampRaw,
-              hostMonotonicNs = arrivalNs,
-              hostUtcMs = utcMs,
-              rawPacketIndex = sub.generationCounter.toLong()
-            )
-            if (decoded == null) {
-              connectionManager.aapSession.recordInputReportOutcome(
-                com.example.protocol.InputReportOutcome.REJECTED,
-                "FusedMotionDecoder returned null (devId=${sub.deviceId}, payloadLen=${sub.payload.size})"
-              )
-            } else {
-              val prev = if (effectiveSide == EarbudSide.LEFT) _leftFused.value else _rightFused.value
-              val unchanged = prev != null && isFusedSampleUnchanged(prev, decoded)
-              connectionManager.aapSession.recordInputReportOutcome(
-                if (unchanged) com.example.protocol.InputReportOutcome.UNCHANGED
-                else com.example.protocol.InputReportOutcome.PROPAGATED
-              )
-              _fusedSamples.tryEmit(decoded)
-              if (effectiveSide == EarbudSide.LEFT) {
-                _leftFused.value = decoded
-                leftTracker.record(arrivalNs)
-                _leftStats.value = leftTracker.snapshot(isAvailable = true, isActive = true, uptimeMs = 0L)
-              } else {
-                _rightFused.value = decoded
-                rightTracker.record(arrivalNs)
-                _rightStats.value = rightTracker.snapshot(isAvailable = true, isActive = true, uptimeMs = 0L)
-              }
-              updateStatuses()
-            }
-          }
+        if (decoded == null) {
+          metrics.parserErrors.incrementAndGet()
+          connectionManager.aapSession.recordInputReportOutcome(
+            InputReportOutcome.REJECTED,
+            "FusedMotionDecoder rejected pkt=#${sub.rawPacketIndex}.${sub.subPacketIndex} (wireId=${sub.deviceId}, len=${sub.payload.size})"
+          )
+          return
+        }
 
-          dev.isRawAccel -> {
-            val idx = if (effectiveSide == EarbudSide.LEFT) leftSampleCounter.incrementAndGet() else rightSampleCounter.incrementAndGet()
-            val raw = AccelerometerDecoder.decode(
-              payload = sub.payload,
-              sessionId = activeSessionId,
-              sensorId = sensorId,
-              earbudSide = effectiveSide,
-              segmentId = segId,
-              sampleIndex = idx,
-              sensorTimestampRaw = sub.deviceTimestampRaw,
-              hostMonotonicNs = arrivalNs,
-              hostUtcMs = utcMs,
-              statusFlags = sub.statusByte,
-              rawPacketIndex = sub.generationCounter.toLong()
-            )
-            if (raw != null) {
-              connectionManager.aapSession.recordInputReportOutcome(com.example.protocol.InputReportOutcome.PROPAGATED)
-              _rawSamples.tryEmit(raw)
-            } else {
-              connectionManager.aapSession.recordInputReportOutcome(
-                com.example.protocol.InputReportOutcome.REJECTED,
-                "AccelerometerDecoder returned null (payloadLen=${sub.payload.size})"
-              )
+        metrics.stage5ValidDecodedSamples.incrementAndGet()
+        metrics.hostIntervalTracker.record(arrivalNs)
+        decoded.sensorTimestampNs?.takeIf { it > 0L }?.let { metrics.deviceIntervalTracker.record(it) }
+
+        val counterInt = decoded.sampleCounter?.toInt()
+        val isCounterDup = metrics.counterTracker.record(counterInt, segId)
+        if (isCounterDup) {
+          metrics.duplicateReports.incrementAndGet()
+        }
+
+        val prev = when (side) {
+          EarbudSide.LEFT -> latestLeftForUi
+          EarbudSide.RIGHT -> latestRightForUi
+          EarbudSide.UNKNOWN -> latestUnknownForUi
+        }
+        val unchanged = prev != null && isFusedSampleUnchanged(prev, decoded)
+        connectionManager.aapSession.recordInputReportOutcome(
+          if (unchanged) InputReportOutcome.UNCHANGED else InputReportOutcome.PROPAGATED
+        )
+
+        // Stage 6: Direct reliable dispatch to recorder (overflow-checked)
+        metrics.stage6SamplesDispatched.incrementAndGet()
+        onFusedForRecorder?.invoke(decoded)
+
+        // Stage 9: Checked UI telemetry channel (zero silent drops!)
+        val uiSend = _uiFusedChannel.trySend(decoded)
+        if (uiSend.isSuccess) {
+          metrics.stage9SamplesDeliveredToUi.incrementAndGet()
+        } else {
+          metrics.uiTelemetryDrops.incrementAndGet()
+        }
+
+        when (side) {
+          EarbudSide.LEFT -> {
+            latestLeftForUi = decoded
+            lastLeftArrivalNs = arrivalNs
+            lastLeftSensorSeg = segId
+            leftTracker.record(arrivalNs)
+            if (connectionManager.operatingMode.value == OperatingMode.DEEP_DIAGNOSTICS) {
+              _leftFused.value = decoded
             }
           }
-
-          dev.isRawGyro -> {
-            val idx = if (effectiveSide == EarbudSide.LEFT) leftSampleCounter.incrementAndGet() else rightSampleCounter.incrementAndGet()
-            val raw = GyroscopeDecoder.decode(
-              payload = sub.payload,
-              sessionId = activeSessionId,
-              sensorId = sensorId,
-              earbudSide = effectiveSide,
-              segmentId = segId,
-              sampleIndex = idx,
-              sensorTimestampRaw = sub.deviceTimestampRaw,
-              hostMonotonicNs = arrivalNs,
-              hostUtcMs = utcMs,
-              statusFlags = sub.statusByte,
-              rawPacketIndex = sub.generationCounter.toLong()
-            )
-            if (raw != null) {
-              connectionManager.aapSession.recordInputReportOutcome(com.example.protocol.InputReportOutcome.PROPAGATED)
-              _rawSamples.tryEmit(raw)
-            } else {
-              connectionManager.aapSession.recordInputReportOutcome(
-                com.example.protocol.InputReportOutcome.REJECTED,
-                "GyroscopeDecoder returned null (payloadLen=${sub.payload.size})"
-              )
+          EarbudSide.RIGHT -> {
+            latestRightForUi = decoded
+            lastRightArrivalNs = arrivalNs
+            lastRightSensorSeg = segId
+            rightTracker.record(arrivalNs)
+            if (connectionManager.operatingMode.value == OperatingMode.DEEP_DIAGNOSTICS) {
+              _rightFused.value = decoded
+            }
+          }
+          EarbudSide.UNKNOWN -> {
+            latestUnknownForUi = decoded
+            lastUnknownArrivalNs = arrivalNs
+            unknownTracker.record(arrivalNs)
+            if (connectionManager.operatingMode.value == OperatingMode.DEEP_DIAGNOSTICS) {
+              _unknownFused.value = decoded
             }
           }
         }
+
+        checkOverlappingIndependence(arrivalNs)
       }
+
+      dev.isRawAccel -> {
+        val sampleIndex = rawAccelHistoricalCount.incrementAndGet()
+        val raw = AccelerometerDecoder.decode(
+          payload = sub.payload,
+          parsedDescriptor = dev.parsedDescriptor,
+          reportIdHint = sub.reportId,
+          sessionId = activeSessionId,
+          sensorId = report.sensorId,
+          earbudSide = side,
+          identitySource = report.identitySource,
+          connectionSegmentId = connSegId,
+          segmentId = segId,
+          sampleIndex = sampleIndex,
+          sensorTimestampRaw = sub.deviceTimestampRaw,
+          hostMonotonicNs = arrivalNs,
+          hostUtcMs = utcMs,
+          statusFlags = sub.statusByte,
+          rawPacketIndex = sub.rawPacketIndex,
+          subPacketIndex = sub.subPacketIndex,
+          generationCounter = sub.generationCounter,
+          wireDeviceId = sub.deviceId
+        )
+        if (raw == null) {
+          metrics.parserErrors.incrementAndGet()
+          connectionManager.aapSession.recordInputReportOutcome(
+            InputReportOutcome.REJECTED,
+            "AccelerometerDecoder rejected payloadLen=${sub.payload.size}"
+          )
+          return
+        }
+        metrics.stage5ValidDecodedSamples.incrementAndGet()
+        rawAccelTracker.record(arrivalNs)
+        latestRawAccelForUi = raw
+        connectionManager.aapSession.recordInputReportOutcome(InputReportOutcome.PROPAGATED)
+        metrics.stage6SamplesDispatched.incrementAndGet()
+        onRawForRecorder?.invoke(raw)
+        if (_uiRawChannel.trySend(raw).isSuccess) {
+          metrics.stage9SamplesDeliveredToUi.incrementAndGet()
+        } else {
+          metrics.uiTelemetryDrops.incrementAndGet()
+        }
+        when (side) {
+          EarbudSide.LEFT -> lastLeftArrivalNs = arrivalNs
+          EarbudSide.RIGHT -> lastRightArrivalNs = arrivalNs
+          EarbudSide.UNKNOWN -> lastUnknownArrivalNs = arrivalNs
+        }
+      }
+
+      dev.isRawGyro -> {
+        val sampleIndex = rawGyroHistoricalCount.incrementAndGet()
+        val raw = GyroscopeDecoder.decode(
+          payload = sub.payload,
+          parsedDescriptor = dev.parsedDescriptor,
+          reportIdHint = sub.reportId,
+          sessionId = activeSessionId,
+          sensorId = report.sensorId,
+          earbudSide = side,
+          identitySource = report.identitySource,
+          connectionSegmentId = connSegId,
+          segmentId = segId,
+          sampleIndex = sampleIndex,
+          sensorTimestampRaw = sub.deviceTimestampRaw,
+          hostMonotonicNs = arrivalNs,
+          hostUtcMs = utcMs,
+          statusFlags = sub.statusByte,
+          rawPacketIndex = sub.rawPacketIndex,
+          subPacketIndex = sub.subPacketIndex,
+          generationCounter = sub.generationCounter,
+          wireDeviceId = sub.deviceId
+        )
+        if (raw == null) {
+          metrics.parserErrors.incrementAndGet()
+          connectionManager.aapSession.recordInputReportOutcome(
+            InputReportOutcome.REJECTED,
+            "GyroscopeDecoder rejected payloadLen=${sub.payload.size}"
+          )
+          return
+        }
+        metrics.stage5ValidDecodedSamples.incrementAndGet()
+        rawGyroTracker.record(arrivalNs)
+        latestRawGyroForUi = raw
+        connectionManager.aapSession.recordInputReportOutcome(InputReportOutcome.PROPAGATED)
+        metrics.stage6SamplesDispatched.incrementAndGet()
+        onRawForRecorder?.invoke(raw)
+        if (_uiRawChannel.trySend(raw).isSuccess) {
+          metrics.stage9SamplesDeliveredToUi.incrementAndGet()
+        } else {
+          metrics.uiTelemetryDrops.incrementAndGet()
+        }
+        when (side) {
+          EarbudSide.LEFT -> lastLeftArrivalNs = arrivalNs
+          EarbudSide.RIGHT -> lastRightArrivalNs = arrivalNs
+          EarbudSide.UNKNOWN -> lastUnknownArrivalNs = arrivalNs
+        }
+      }
+    }
+  }
+
+  private fun checkOverlappingIndependence(nowNs: Long) {
+    val l = latestLeftForUi ?: return
+    val r = latestRightForUi ?: return
+    val timeoutNs = _freshnessTimeoutMs.value * 1_000_000L
+    if (abs(l.hostMonotonicNs - r.hostMonotonicNs) > timeoutNs) return
+    if (nowNs - lastOverlapCheckNs < 20_000_000L) return
+    lastOverlapCheckNs = nowNs
+
+    val gyroDiff = (abs(l.gyroXDps - r.gyroXDps) + abs(l.gyroYDps - r.gyroYDps) + abs(l.gyroZDps - r.gyroZDps)).toDouble()
+    overlapPairCount++
+    overlapDiffAccum += gyroDiff
+  }
+
+  fun refreshStatuses(nowNs: Long = monoClockNs()) {
+    val diag = connectionManager.transportDiagnostics.value
+    if (diag.state != TransportConnectionState.CONNECTED) {
+      _leftStatus.value = StreamSourceState.DISCONNECTED
+      _rightStatus.value = StreamSourceState.DISCONNECTED
+      _unknownStatus.value = StreamSourceState.DISCONNECTED
+      return
     }
 
-    scope.launch {
-      connectionManager.transportDiagnostics.collect {
-        updateStatuses()
-      }
+    val timeoutNs = _freshnessTimeoutMs.value * 1_000_000L
+    val activeDevices = connectionManager.deviceRegistry.activeDevices.value
+    val curSeg = connectionManager.deviceRegistry.currentSensorSegmentId()
+
+    val leftActive = lastLeftArrivalNs > 0L && (nowNs - lastLeftArrivalNs) <= timeoutNs
+    val rightActive = lastRightArrivalNs > 0L && (nowNs - lastRightArrivalNs) <= timeoutNs
+    val unknownActive = lastUnknownArrivalNs > 0L && (nowNs - lastUnknownArrivalNs) <= timeoutNs
+
+    val prevLeft = _leftStatus.value
+    val prevRight = _rightStatus.value
+
+    val newLeft = when {
+      leftActive && rightActive ->
+        if (dualPhysicalVerified) StreamSourceState.DUAL_VERIFIED else StreamSourceState.DUAL_CANDIDATE
+      leftActive -> StreamSourceState.STREAM_ACTIVE
+      lastLeftArrivalNs > 0L -> StreamSourceState.STREAM_STALE
+      requestedLeftInSeg == curSeg -> StreamSourceState.STREAM_REQUESTED
+      activeDevices.any { it.side == EarbudSide.LEFT } -> StreamSourceState.DISCOVERED
+      else -> StreamSourceState.UNAVAILABLE
     }
+
+    val newRight = when {
+      leftActive && rightActive ->
+        if (dualPhysicalVerified) StreamSourceState.DUAL_VERIFIED else StreamSourceState.DUAL_CANDIDATE
+      rightActive -> StreamSourceState.STREAM_ACTIVE
+      lastRightArrivalNs > 0L -> StreamSourceState.STREAM_STALE
+      requestedRightInSeg == curSeg -> StreamSourceState.STREAM_REQUESTED
+      activeDevices.any { it.side == EarbudSide.RIGHT } -> StreamSourceState.DISCOVERED
+      else -> StreamSourceState.UNAVAILABLE
+    }
+
+    val newUnknown = when {
+      unknownActive -> StreamSourceState.IDENTITY_UNKNOWN
+      lastUnknownArrivalNs > 0L -> StreamSourceState.STREAM_STALE
+      else -> StreamSourceState.UNAVAILABLE
+    }
+
+    if (prevLeft == StreamSourceState.STREAM_ACTIVE && newLeft == StreamSourceState.STREAM_STALE) {
+      connectionManager.pipelineMetrics.staleEvents.incrementAndGet()
+    }
+    if (prevRight == StreamSourceState.STREAM_ACTIVE && newRight == StreamSourceState.STREAM_STALE) {
+      connectionManager.pipelineMetrics.staleEvents.incrementAndGet()
+    }
+
+    _leftStatus.value = newLeft
+    _rightStatus.value = newRight
+    _unknownStatus.value = newUnknown
+  }
+
+  private fun publishStatsAndLatestUi(nowNs: Long) {
+    val activeDevs = connectionManager.deviceRegistry.activeDevices.value
+    val timeoutNs = _freshnessTimeoutMs.value * 1_000_000L
+    val up = if (connectionManager.pipelineMetrics.startMonotonicNs > 0L) {
+      (nowNs - connectionManager.pipelineMetrics.startMonotonicNs) / 1_000_000L
+    } else 0L
+
+    _leftFused.value = latestLeftForUi
+    _rightFused.value = latestRightForUi
+    _unknownFused.value = latestUnknownForUi
+    _latestRawAccel.value = latestRawAccelForUi
+    _latestRawGyro.value = latestRawGyroForUi
+
+    _leftStats.value = leftTracker.snapshotHealth(
+      streamName = "imu_left_fused",
+      requestedHz = connectionManager.requestedStreamHz.toDouble(),
+      isAvailable = activeDevs.any { it.side == EarbudSide.LEFT },
+      isActive = lastLeftArrivalNs > 0L && (nowNs - lastLeftArrivalNs) <= timeoutNs,
+      uptimeMs = up
+    )
+    _rightStats.value = rightTracker.snapshotHealth(
+      streamName = "imu_right_fused",
+      requestedHz = connectionManager.requestedStreamHz.toDouble(),
+      isAvailable = activeDevs.any { it.side == EarbudSide.RIGHT },
+      isActive = lastRightArrivalNs > 0L && (nowNs - lastRightArrivalNs) <= timeoutNs,
+      uptimeMs = up
+    )
+    _unknownStats.value = unknownTracker.snapshotHealth(
+      streamName = "imu_unknown_fused",
+      requestedHz = connectionManager.requestedStreamHz.toDouble(),
+      isAvailable = unknownHistoricalCount.get() > 0L,
+      isActive = lastUnknownArrivalNs > 0L && (nowNs - lastUnknownArrivalNs) <= timeoutNs,
+      uptimeMs = up
+    )
+    _rawAccelStats.value = rawAccelTracker.snapshotHealth(
+      streamName = "imu_raw_accel",
+      requestedHz = connectionManager.requestedStreamHz.toDouble(),
+      isAvailable = activeDevs.any { it.isRawAccel },
+      isActive = rawAccelHistoricalCount.get() > 0L &&
+        (_rawAccelStats.value.lastSampleArrivalNs.let { it > 0L && (nowNs - it) <= timeoutNs }),
+      uptimeMs = up
+    )
+    _rawGyroStats.value = rawGyroTracker.snapshotHealth(
+      streamName = "imu_raw_gyro",
+      requestedHz = connectionManager.requestedStreamHz.toDouble(),
+      isAvailable = activeDevs.any { it.isRawGyro },
+      isActive = rawGyroHistoricalCount.get() > 0L &&
+        (_rawGyroStats.value.lastSampleArrivalNs.let { it > 0L && (nowNs - it) <= timeoutNs }),
+      uptimeMs = up
+    )
   }
 
   private fun isFusedSampleUnchanged(prev: AirPodsFusedSample, curr: AirPodsFusedSample): Boolean {
@@ -207,44 +563,19 @@ class DualSensorCoordinator(
   }
 
   fun currentDualMode(): DualAcquisitionMode {
-    val hasLeft = _leftStatus.value == EarbudConnectionStatus.SINGLE_STREAM_ACTIVE ||
-      _leftStatus.value == EarbudConnectionStatus.DUAL_STREAM_VERIFIED
-    val hasRight = _rightStatus.value == EarbudConnectionStatus.SINGLE_STREAM_ACTIVE ||
-      _rightStatus.value == EarbudConnectionStatus.DUAL_STREAM_VERIFIED
+    val l = _leftStatus.value
+    val r = _rightStatus.value
+    val u = _unknownStatus.value
+    val hasLeft = l == StreamSourceState.STREAM_ACTIVE || l == StreamSourceState.DUAL_CANDIDATE || l == StreamSourceState.DUAL_VERIFIED
+    val hasRight = r == StreamSourceState.STREAM_ACTIVE || r == StreamSourceState.DUAL_CANDIDATE || r == StreamSourceState.DUAL_VERIFIED
+    val hasUnknown = u == StreamSourceState.IDENTITY_UNKNOWN
     return when {
-      hasLeft && hasRight -> DualAcquisitionMode.PHONE_PLUS_DUAL
+      hasLeft && hasRight && dualPhysicalVerified -> DualAcquisitionMode.PHONE_PLUS_DUAL
+      hasLeft && hasRight -> DualAcquisitionMode.PHONE_PLUS_DUAL_CANDIDATE
       hasLeft -> DualAcquisitionMode.PHONE_PLUS_LEFT
       hasRight -> DualAcquisitionMode.PHONE_PLUS_RIGHT
+      hasUnknown -> DualAcquisitionMode.PHONE_PLUS_UNKNOWN
       else -> DualAcquisitionMode.PHONE_ONLY
-    }
-  }
-
-  private fun updateStatuses() {
-    val diag = connectionManager.transportDiagnostics.value
-    if (diag.state != TransportConnectionState.CONNECTED) {
-      _leftStatus.value = EarbudConnectionStatus.DISCONNECTED
-      _rightStatus.value = EarbudConnectionStatus.DISCONNECTED
-      return
-    }
-    val hasLeftSamples = leftSampleCounter.get() > 0
-    val hasRightSamples = rightSampleCounter.get() > 0
-    when {
-      hasLeftSamples && hasRightSamples -> {
-        _leftStatus.value = EarbudConnectionStatus.DUAL_STREAM_VERIFIED
-        _rightStatus.value = EarbudConnectionStatus.DUAL_STREAM_VERIFIED
-      }
-      hasLeftSamples -> {
-        _leftStatus.value = EarbudConnectionStatus.SINGLE_STREAM_ACTIVE
-        _rightStatus.value = EarbudConnectionStatus.STREAM_UNAVAILABLE
-      }
-      hasRightSamples -> {
-        _leftStatus.value = EarbudConnectionStatus.STREAM_UNAVAILABLE
-        _rightStatus.value = EarbudConnectionStatus.SINGLE_STREAM_ACTIVE
-      }
-      else -> {
-        _leftStatus.value = EarbudConnectionStatus.CONNECTED_WITHOUT_IMU
-        _rightStatus.value = EarbudConnectionStatus.CONNECTED_WITHOUT_IMU
-      }
     }
   }
 }

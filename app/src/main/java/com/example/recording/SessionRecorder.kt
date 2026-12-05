@@ -7,6 +7,7 @@ import android.os.SystemClock
 import com.example.bluetooth.AirPodsConnectionManager
 import com.example.bluetooth.TimestampedPacket
 import com.example.calibration.CalibrationEngine
+import com.example.protocol.AacpFrameReassembler
 import com.example.sensors.AirPodsFusedSample
 import com.example.sensors.AirPodsRawSample
 import com.example.sensors.AndroidSensorSample
@@ -39,6 +40,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -65,6 +67,7 @@ private sealed class RecordItem {
   data class FusedSample(val s: AirPodsFusedSample) : RecordItem()
   data class RawSample(val s: AirPodsRawSample) : RecordItem()
   data class Packet(val p: TimestampedPacket) : RecordItem()
+  data class Reassembled(val f: AacpFrameReassembler.ReassembledFrame) : RecordItem()
   data class Marker(val e: SessionEvent) : RecordItem()
   data class Anchor(val a: ClockAnchor) : RecordItem()
   data class Battery(val b: BatteryHealthSample) : RecordItem()
@@ -80,7 +83,7 @@ class SessionRecorder(
   private val exportManager: ExportManager
 ) {
   companion object {
-    const val QUEUE_CAPACITY = 4096
+    const val QUEUE_CAPACITY = 16384
   }
 
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -97,14 +100,13 @@ class SessionRecorder(
   private val overflowReported = AtomicLong(0)
 
   private var writerJob: Job? = null
-  private var collectorsJob: Job? = null
   private var tickerJob: Job? = null
 
   private var activeDir: File? = null
   private var activeMeta: SessionMetadata? = null
   private var startMonotonicNs: Long = 0L
 
-  private val driftEstimators = mutableMapOf<String, ClockDriftEstimator>()
+  private val driftEstimators = ConcurrentHashMap<String, ClockDriftEstimator>()
   private val phoneCount = AtomicLong(0)
   private val airPodCount = AtomicLong(0)
   private val packetCount = AtomicLong(0)
@@ -127,6 +129,7 @@ class SessionRecorder(
       val dir = File(sessionRepository.sessionsRoot, sessionId).apply { mkdirs() }
       File(dir, "active_session.lock").writeText("$utcNow\n$monoNow\n")
 
+      val opMode = connectionManager.operatingMode.value
       val cleanName = sessionNameInput.trim().ifBlank { "Ski Run $stamp" }
       val meta = (metadataDraft ?: SessionMetadata(
         sessionId = sessionId,
@@ -136,8 +139,9 @@ class SessionRecorder(
         phoneModel = "${Build.MANUFACTURER} ${Build.MODEL}",
         androidRelease = Build.VERSION.RELEASE ?: "unknown",
         androidBuild = Build.DISPLAY ?: "unknown",
-        appVersion = "2.1.0",
+        appVersion = "2.3.0",
         acquisitionProfile = samplingConfig.profile,
+        operatingMode = opMode,
         samplingConfig = samplingConfig,
         dualMode = coordinator.currentDualMode()
       )).copy(
@@ -146,6 +150,7 @@ class SessionRecorder(
         startUtcMs = utcNow,
         startMonotonicNs = monoNow,
         acquisitionProfile = samplingConfig.profile,
+        operatingMode = opMode,
         samplingConfig = samplingConfig,
         dualMode = coordinator.currentDualMode()
       )
@@ -169,8 +174,45 @@ class SessionRecorder(
       val ch = Channel<RecordItem>(QUEUE_CAPACITY)
       queue = ch
 
-      // Start writer thread
+      // Start writer thread before wiring direct sinks
       startWriterLoop(dir, ch)
+
+      // Wire direct, overflow-checked sinks (independent of UI flows)
+      coordinator.androidSensorSource.onSampleForRecorder = { s, idx ->
+        enqueueSample(
+          item = RecordItem.PhoneSample(s),
+          source = "phone_sensor_${s.sensorType}",
+          rawPacketIndex = null,
+          sampleIndex = idx
+        )
+      }
+      coordinator.onFusedForRecorder = { s ->
+        val key = "airpod_${s.earbudSide.label}_conn${s.connectionSegmentId}_seg${s.segmentId}_${s.sensorId}"
+        val est = driftEstimators.getOrPut(key) {
+          ClockDriftEstimator(key, s.segmentId, s.connectionSegmentId)
+        }
+        s.sensorTimestampNs?.let { est.addObservation(it, s.hostMonotonicNs) }
+        enqueueSample(
+          item = RecordItem.FusedSample(s),
+          source = "airpods_fused_${s.earbudSide.label}",
+          rawPacketIndex = s.rawPacketIndex,
+          sampleIndex = s.sampleIndex
+        )
+      }
+      coordinator.onRawForRecorder = { r ->
+        enqueueSample(
+          item = RecordItem.RawSample(r),
+          source = "airpods_raw_${r.streamKind}_${r.earbudSide.label}",
+          rawPacketIndex = r.rawPacketIndex,
+          sampleIndex = r.sampleIndex
+        )
+      }
+      connectionManager.onRawPacketForRecorder = { p ->
+        enqueueControlOrRaw(RecordItem.Packet(p), "bt_raw_packet", p.packetIndex, null)
+      }
+      connectionManager.onReassembledFrameForRecorder = { f ->
+        enqueueControlOrRaw(RecordItem.Reassembled(f), "aacp_reassembled_frame", f.lastPacketIndex, null)
+      }
 
       // Start Android torso IMU & barometer
       coordinator.androidSensorSource.start(samplingConfig)
@@ -180,35 +222,8 @@ class SessionRecorder(
         connectionManager.deviceRegistry.currentSegmentId(),
         ClockAnchorReason.SESSION_START
       )
-      enqueue(RecordItem.Anchor(anchor))
-      addMarker(SessionMarkerType.SESSION_START, "Profile=${samplingConfig.profile.name}")
-
-      // Collect streams into bounded queue
-      collectorsJob = scope.launch {
-        launch {
-          coordinator.androidSensorSource.samples.collect { s ->
-            enqueue(RecordItem.PhoneSample(s))
-          }
-        }
-        launch {
-          coordinator.fusedSamples.collect { s ->
-            val key = "airpod_${s.earbudSide.label}"
-            val est = driftEstimators.getOrPut(key) { ClockDriftEstimator(key, s.segmentId) }
-            s.sensorTimestampNs?.let { est.addObservation(it, s.hostMonotonicNs) }
-            enqueue(RecordItem.FusedSample(s))
-          }
-        }
-        launch {
-          coordinator.rawSamples.collect { r ->
-            enqueue(RecordItem.RawSample(r))
-          }
-        }
-        launch {
-          connectionManager.rawPackets.collect { p ->
-            enqueue(RecordItem.Packet(p))
-          }
-        }
-      }
+      enqueueControlOrRaw(RecordItem.Anchor(anchor), "clock_anchor", null, null)
+      addMarker(SessionMarkerType.SESSION_START, "Profile=${samplingConfig.profile.name},Mode=${opMode.name}")
 
       // Live UI telemetry ticker (1 Hz, negligible overhead)
       tickerJob = scope.launch {
@@ -254,7 +269,7 @@ class SessionRecorder(
       notes = notes.trim()
     )
     markerCount.incrementAndGet()
-    enqueue(RecordItem.Marker(event))
+    enqueueControlOrRaw(RecordItem.Marker(event), "marker", null, null)
     _state.value = _state.value.copy(
       markerCount = markerCount.get(),
       recentEvents = (listOf(event) + _state.value.recentEvents).take(25)
@@ -265,7 +280,7 @@ class SessionRecorder(
     if (!_state.value.isRecording) return
     val seg = connectionManager.deviceRegistry.currentSegmentId()
     val (anchor, jumpMs) = clockAnchorManager.recordAnchor(seg, reason)
-    enqueue(RecordItem.Anchor(anchor))
+    enqueueControlOrRaw(RecordItem.Anchor(anchor), "clock_anchor", null, null)
     if (jumpMs != null) {
       addMarker(SessionMarkerType.CLOCK_JUMP, "Detected UTC jump ${jumpMs}ms")
     }
@@ -273,7 +288,7 @@ class SessionRecorder(
 
   fun recordBatteryHealth(sample: BatteryHealthSample) {
     if (!_state.value.isRecording) return
-    enqueue(RecordItem.Battery(sample))
+    enqueueControlOrRaw(RecordItem.Battery(sample), "battery_health", null, null)
   }
 
   suspend fun stopSession(): Result<String?> = withContext(Dispatchers.IO) {
@@ -290,24 +305,32 @@ class SessionRecorder(
       delay(80)
       coordinator.androidSensorSource.stop()
 
+      // Detach recorder callbacks cleanly
+      coordinator.androidSensorSource.onSampleForRecorder = null
+      coordinator.onFusedForRecorder = null
+      coordinator.onRawForRecorder = null
+      connectionManager.onRawPacketForRecorder = null
+      connectionManager.onReassembledFrameForRecorder = null
+
       val (endAnchor, _) = clockAnchorManager.recordAnchor(
         connectionManager.deviceRegistry.currentSegmentId(),
         ClockAnchorReason.SESSION_END
       )
-      enqueue(RecordItem.Anchor(endAnchor))
+      enqueueControlOrRaw(RecordItem.Anchor(endAnchor), "clock_anchor", null, null)
       addMarker(SessionMarkerType.SESSION_END, "")
       delay(60)
 
-      collectorsJob?.cancel()
       tickerJob?.cancel()
       queue?.close()
       writerJob?.join()
 
-      // Save updated metadata, sensor inventory, calibration profiles, protocol log, quality report
+      connectionManager.publishCoherentUiSnapshots()
+
       if (meta != null) {
         val finalMeta = meta.copy(
           endUtcMs = endUtc,
           endMonotonicNs = endMono,
+          operatingMode = connectionManager.operatingMode.value,
           dualMode = coordinator.currentDualMode()
         )
         File(dir, "metadata.json").writeText(JsonSerializer.sessionMetadataToJson(finalMeta))
@@ -338,13 +361,20 @@ class SessionRecorder(
         addAll(coordinator.androidSensorSource.publishStatsSnapshot().values)
         if (coordinator.leftStats.value.sampleCount > 0) add(coordinator.leftStats.value)
         if (coordinator.rightStats.value.sampleCount > 0) add(coordinator.rightStats.value)
+        if (coordinator.unknownStats.value.sampleCount > 0) add(coordinator.unknownStats.value)
+        if (coordinator.rawAccelStats.value.sampleCount > 0) add(coordinator.rawAccelStats.value)
+        if (coordinator.rawGyroStats.value.sampleCount > 0) add(coordinator.rawGyroStats.value)
       }
       val missingList = buildList {
         if (coordinator.leftStats.value.sampleCount == 0L) add("imu_left_fused (not connected / unavailable)")
         if (coordinator.rightStats.value.sampleCount == 0L) add("imu_right_fused (not connected / unavailable)")
+        if (coordinator.unknownStats.value.sampleCount > 0L) {
+          add("imu_unknown_fused (${coordinator.unknownStats.value.sampleCount} samples recorded with unresolved earbud identity)")
+        }
         inventory.filter { !it.available }.forEach { add("${it.stringType} (hardware unavailable)") }
       }
       val durationMs = ((endMono - startMonotonicNs) / 1_000_000L).coerceAtLeast(0L)
+      val pipelineSnap = connectionManager.pipelineMetrics.snapshot(endMono)
       File(dir, "quality_report.json").writeText(
         JsonSerializer.qualityReportToJson(
           sessionId = dir.name,
@@ -353,7 +383,9 @@ class SessionRecorder(
           decoderErrors = connectionManager.aapSession.decoderErrors.value,
           streamStats = statsList,
           syncEstimates = driftEstimators.values.map { it.currentEstimate() },
-          missingStreamsDocumented = missingList
+          missingStreamsDocumented = missingList,
+          operatingMode = connectionManager.operatingMode.value,
+          pipelineMetrics = pipelineSnap
         )
       )
 
@@ -370,18 +402,49 @@ class SessionRecorder(
     }
   }
 
-  private fun enqueue(item: RecordItem) {
+  private fun enqueueSample(
+    item: RecordItem,
+    source: String,
+    rawPacketIndex: Long?,
+    sampleIndex: Long?
+  ) {
+    val ch = queue ?: return
+    val sent = ch.trySend(item)
+    if (sent.isSuccess) {
+      queueSizeApprox.incrementAndGet()
+      connectionManager.pipelineMetrics.stage7SamplesAcceptedByRecorderQueue.incrementAndGet()
+    } else {
+      handleOverflow(source, rawPacketIndex, sampleIndex)
+    }
+  }
+
+  private fun enqueueControlOrRaw(
+    item: RecordItem,
+    source: String,
+    rawPacketIndex: Long?,
+    sampleIndex: Long?
+  ) {
     val ch = queue ?: return
     val sent = ch.trySend(item)
     if (sent.isSuccess) {
       queueSizeApprox.incrementAndGet()
     } else {
-      val ov = overflowCount.incrementAndGet()
-      if (ov - overflowReported.get() >= 25 || ov == 1L) {
-        overflowReported.set(ov)
-        // Best-effort log without recursing into full queue
-        connectionManager.appendLog("WARNING: Recorder queue overflow count=$ov")
-      }
+      handleOverflow(source, rawPacketIndex, sampleIndex)
+    }
+  }
+
+  private fun handleOverflow(
+    source: String,
+    rawPacketIndex: Long?,
+    sampleIndex: Long?
+  ) {
+    val ov = overflowCount.incrementAndGet()
+    connectionManager.pipelineMetrics.recordRecorderOverflow(source, rawPacketIndex, sampleIndex)
+    if (ov - overflowReported.get() >= 25 || ov == 1L) {
+      overflowReported.set(ov)
+      connectionManager.appendLog(
+        "WARNING: Recorder queue overflow count=$ov source=$source rawPkt=$rawPacketIndex sampleIdx=$sampleIndex"
+      )
     }
   }
 
@@ -389,6 +452,7 @@ class SessionRecorder(
     writerJob = scope.launch(writerDispatcher) {
       val androidWriter = AndroidSensorBinaryWriter(File(dir, "android_sensor_events.bin"))
       val packetWriter = RawPacketBinaryWriter(File(dir, "raw_packets.bin"))
+      var reassembledWriter: ReassembledFrameBinaryWriter? = null
       var airPodsWriter: AirPodsSampleBinaryWriter? = null
 
       val anchorsWriter = BufferedWriter(FileWriter(File(dir, "clock_anchors.csv"), false), 8192).apply {
@@ -408,55 +472,70 @@ class SessionRecorder(
       try {
         for (item in ch) {
           queueSizeApprox.decrementAndGet()
-          when (item) {
+          val bytesWritten: Long = when (item) {
             is RecordItem.PhoneSample -> {
-              androidWriter.write(item.s)
               phoneCount.incrementAndGet()
+              connectionManager.pipelineMetrics.stage8SamplesWrittenToStorage.incrementAndGet()
+              androidWriter.write(item.s)
             }
             is RecordItem.FusedSample -> {
               if (airPodsWriter == null) {
                 airPodsWriter = AirPodsSampleBinaryWriter(File(dir, "airpods_samples.bin"))
               }
-              airPodsWriter.writeFused(item.s)
               airPodCount.incrementAndGet()
+              connectionManager.pipelineMetrics.stage8SamplesWrittenToStorage.incrementAndGet()
+              airPodsWriter.writeFused(item.s)
             }
             is RecordItem.RawSample -> {
               if (airPodsWriter == null) {
                 airPodsWriter = AirPodsSampleBinaryWriter(File(dir, "airpods_samples.bin"))
               }
-              airPodsWriter.writeRaw(item.s)
               airPodCount.incrementAndGet()
+              connectionManager.pipelineMetrics.stage8SamplesWrittenToStorage.incrementAndGet()
+              airPodsWriter.writeRaw(item.s)
             }
             is RecordItem.Packet -> {
-              packetWriter.write(item.p)
               packetCount.incrementAndGet()
+              packetWriter.write(item.p)
+            }
+            is RecordItem.Reassembled -> {
+              if (reassembledWriter == null) {
+                reassembledWriter = ReassembledFrameBinaryWriter(File(dir, "reassembled_frames.bin"))
+              }
+              reassembledWriter.write(item.f)
             }
             is RecordItem.Marker -> {
-              eventsWriter.write(JsonSerializer.eventToJsonLine(item.e))
+              val line = JsonSerializer.eventToJsonLine(item.e)
+              eventsWriter.write(line)
               eventsWriter.newLine()
+              line.length.toLong() + 1L
             }
             is RecordItem.Anchor -> {
               val a = item.a
-              anchorsWriter.write(
-                "${a.anchorIndex},${a.segmentId},${a.monotonicBeforeNs},${a.utcMs},${a.monotonicAfterNs},${a.estimatedUncertaintyNs},${a.reason.name}"
-              )
+              val line = "${a.anchorIndex},${a.segmentId},${a.monotonicBeforeNs},${a.utcMs},${a.monotonicAfterNs},${a.estimatedUncertaintyNs},${a.reason.name}"
+              anchorsWriter.write(line)
               anchorsWriter.newLine()
+              line.length.toLong() + 1L
             }
             is RecordItem.Battery -> {
               val b = item.b
-              batteryWriter.write(
-                "${b.utcMs},${b.monotonicNs},${b.phoneBatteryPercent},${b.phoneBatteryTempC ?: ""},${b.phoneChargingState}," +
-                  "${b.airPodLeftBatteryPercent ?: ""},${b.airPodRightBatteryPercent ?: ""},${b.availableStorageBytes}," +
-                  "${String.format(Locale.US, "%.1f", b.queueUtilizationPercent)},${b.bluetoothStatus},${b.streamAvailability}"
-              )
+              val line = "${b.utcMs},${b.monotonicNs},${b.phoneBatteryPercent},${b.phoneBatteryTempC ?: ""},${b.phoneChargingState}," +
+                "${b.airPodLeftBatteryPercent ?: ""},${b.airPodRightBatteryPercent ?: ""},${b.availableStorageBytes}," +
+                "${String.format(Locale.US, "%.1f", b.queueUtilizationPercent)},${b.bluetoothStatus},${b.streamAvailability}"
+              batteryWriter.write(line)
               batteryWriter.newLine()
+              line.length.toLong() + 1L
             }
+          }
+          if (bytesWritten > 0L) {
+            connectionManager.pipelineMetrics.storageBytesWritten.addAndGet(bytesWritten)
           }
 
           val nowMs = SystemClock.elapsedRealtime()
           if (nowMs - lastFlushMs >= 2000L) {
             androidWriter.flush()
             packetWriter.flush()
+            reassembledWriter?.flush()
             airPodsWriter?.flush()
             anchorsWriter.flush()
             eventsWriter.flush()
@@ -467,6 +546,7 @@ class SessionRecorder(
       } finally {
         runCatching { androidWriter.close() }
         runCatching { packetWriter.close() }
+        runCatching { reassembledWriter?.close() }
         runCatching { airPodsWriter?.close() }
         runCatching { anchorsWriter.flush(); anchorsWriter.close() }
         runCatching { eventsWriter.flush(); eventsWriter.close() }

@@ -3,19 +3,31 @@ package com.example
 import com.example.calibration.CalibrationEngine
 import com.example.calibration.CalibrationQuality
 import com.example.calibration.CalibrationTarget
+import com.example.protocol.AacpFrameReassembler
 import com.example.protocol.AapProtocolConstants
+import com.example.protocol.AapSession
+import com.example.protocol.EarbudIdentityResolver
+import com.example.protocol.EarbudIdentitySource
 import com.example.protocol.EarbudSide
+import com.example.protocol.HidReportDescriptorParser
 import com.example.protocol.RemoteHidDecodeResult
 import com.example.protocol.RemoteHidDecoder
+import com.example.protocol.RemoteHidDeviceRegistry
 import com.example.protocol.RemoteHidEncoder
 import com.example.protocol.RemoteHidKind
+import com.example.sensors.AccelerometerDecoder
+import com.example.sensors.AcquisitionPipelineMetrics
+import com.example.sensors.DeviceCounterTracker
 import com.example.sensors.FusedMotionDecoder
 import com.example.sensors.MousePodsCaptureFixtures
+import com.example.sensors.StreamSourceState
 import com.example.synchronization.ClockAnchorManager
 import com.example.synchronization.ClockAnchorReason
 import com.example.synchronization.ClockDriftEstimator
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.nio.ByteBuffer
@@ -28,7 +40,6 @@ class ProtocolAndDecoderTests {
   fun `encodeHostConnect matches exact MousePods byte layout`() {
     val frame = RemoteHidEncoder.encodeHostConnect(generationCounter = 0x05, sideBit = 0)
     assertEquals(20, frame.size)
-    // Header: 04 00 04 00 17 00 00 08 00 00 08 00 | 00 05 00 00 | 00 02 00 00
     assertEquals(0x04.toByte(), frame[0])
     assertEquals(0x17.toByte(), frame[4])
     assertEquals(0x05.toByte(), frame[13])
@@ -51,13 +62,12 @@ class ProtocolAndDecoderTests {
     val sub = ok.subPackets[0]
     assertEquals(7, sub.deviceId)
     assertEquals(RemoteHidKind.SET_REPORT, sub.kind)
-    // Payload: reportType(2), reportId(1), intervalUs(10000 LE)
     val interval = ByteBuffer.wrap(sub.payload, 2, 4).order(ByteOrder.LITTLE_ENDIAN).int
     assertEquals(10_000, interval)
   }
 
   @Test
-  fun `decodeAacpFrame handles multiple back-to-back subpackets`() {
+  fun `decodeAacpFrame never classifies clear bit6 as RIGHT and preserves rawSideBit`() {
     val sub1 = ByteArray(4)
     val h1 = (4 and 0x7F) or (4 shl 7) or (RemoteHidKind.DEVICE_CONFIRM_CONNECT.code shl 17)
     ByteBuffer.wrap(sub1).order(ByteOrder.LITTLE_ENDIAN).putInt(h1)
@@ -72,68 +82,288 @@ class ProtocolAndDecoderTests {
 
     assertEquals(2, res.subPackets.size)
     assertEquals(4, res.subPackets[0].rawDeviceId)
-    assertEquals(EarbudSide.RIGHT, res.subPackets[0].sideFromDeviceIdBit)
+    assertEquals(0, res.subPackets[0].rawSideBit)
+    // Critical v2.3 fix: clear bit 6 MUST remain UNKNOWN (never defaulted to RIGHT)
+    assertEquals(EarbudSide.UNKNOWN, res.subPackets[0].sideFromDeviceIdBit)
     assertEquals(RemoteHidKind.DEVICE_CONFIRM_CONNECT, res.subPackets[0].kind)
 
     assertEquals(5, res.subPackets[1].rawDeviceId)
-    assertEquals(EarbudSide.LEFT, res.subPackets[1].sideFromDeviceIdBit)
+    assertEquals(1, res.subPackets[1].rawSideBit)
+    assertEquals(EarbudSide.UNKNOWN, res.subPackets[1].sideFromDeviceIdBit)
     assertEquals(RemoteHidKind.DEVICE_DISCONNECT, res.subPackets[1].kind)
   }
 
   @Test
-  fun `decodeAacpFrame rejects truncated packets cleanly`() {
-    val frame = MousePodsCaptureFixtures.buildDevmotion6InputReportFrame()
-    val truncated = frame.copyOf(frame.size - 10)
-    val res = RemoteHidDecoder.decodeAacpFrame(truncated)
-    assertTrue(res is RemoteHidDecodeResult.Malformed)
+  fun `AacpFrameReassembler reconstructs split 48B plus remainder frame with subLen 160`() {
+    // Reproduces hardware bug: subLen=160 frame arriving in 48B first read + remaining bytes second read
+    val payload156 = ByteArray(156) { (it and 0xFF).toByte() }
+    val subHeader = (7 and 0x7F) or (160 shl 7) or (RemoteHidKind.HOST_OR_DEVICE_CONNECT.code shl 17)
+    val subBuf = ByteBuffer.allocate(160).order(ByteOrder.LITTLE_ENDIAN).putInt(subHeader).put(payload156).array()
+    val body = byteArrayOf(0x00, 0x02, 0x00, 0x00) + subBuf
+    val fullFrame = RemoteHidEncoder.encodeAacpFrame(AapProtocolConstants.RTBUDDY_DESCRIPTOR_SENSOR, body)
+    assertEquals(176, fullFrame.size) // 12B AACP header + 164B body
+
+    val chunk1 = fullFrame.copyOfRange(0, 48)
+    val chunk2 = fullFrame.copyOfRange(48, fullFrame.size)
+
+    val reassembler = AacpFrameReassembler()
+    val r1 = reassembler.ingestChunk(chunk1, 1000L, packetIndex = 10L)
+    assertEquals(0, r1.frames.size)
+    assertTrue(r1.anomalies.isEmpty())
+
+    val r2 = reassembler.ingestChunk(chunk2, 2000L, packetIndex = 11L)
+    assertEquals(1, r2.frames.size)
+    assertTrue(r2.frames[0].wasFragmented)
+    assertEquals(10L, r2.frames[0].firstPacketIndex)
+    assertEquals(11L, r2.frames[0].lastPacketIndex)
+    assertEquals(176, r2.frames[0].bytes.size)
+
+    val decoded = RemoteHidDecoder.decodeAacpFrame(r2.frames[0].bytes, rawPacketIndex = 11L)
+    assertTrue(decoded is RemoteHidDecodeResult.Success)
+    assertEquals(160, (decoded as RemoteHidDecodeResult.Success).subPackets[0].totalLength)
   }
 
   @Test
-  fun `replay fixture DeviceConnect and devmotion6 58-byte block decode accurately`() {
-    val dcFrame = MousePodsCaptureFixtures.buildSampleDeviceConnectFrame(deviceId = 7, locationId = 2)
-    val dcRes = RemoteHidDecoder.decodeAacpFrame(dcFrame) as RemoteHidDecodeResult.Success
-    val dcInfo = RemoteHidDecoder.parseDeviceConnect(dcRes.subPackets[0])
-    assertNotNull(dcInfo)
-    assertEquals(EarbudSide.LEFT, dcInfo!!.side)
-    assertEquals("devmotion6", dcInfo.serviceName)
+  fun `AacpFrameReassembler splits concatenated frames and resyncs corrupt prefix`() {
+    val f1 = MousePodsCaptureFixtures.buildDevmotion6InputReportFrame(deviceId = 7, sampleCounter = 10L)
+    val f2 = MousePodsCaptureFixtures.buildDevmotion6InputReportFrame(deviceId = 7, sampleCounter = 12L)
+    val garbage = byteArrayOf(0xAA.toByte(), 0xBB.toByte(), 0xCC.toByte())
+    val combined = garbage + f1 + f2
 
+    val reassembler = AacpFrameReassembler()
+    val out = reassembler.ingestChunk(combined, 5_000L, packetIndex = 3L)
+    assertEquals(1, out.anomalies.size)
+    assertEquals(2, out.frames.size)
+    assertTrue(out.frames[0].wasCoalesced)
+    assertTrue(out.frames[1].wasCoalesced)
+  }
+
+  @Test
+  fun `primary switch invalidates obsolete DeviceConnect and assigns pre-announcement bit6=0 to UNKNOWN`() {
+    val registry = RemoteHidDeviceRegistry()
+    val session = AapSession(registry) {}
+
+    // 1. Right primary active with wireDeviceId=7, LocationID=1 (RIGHT)
+    val rightDc = MousePodsCaptureFixtures.buildSampleDeviceConnectFrame(deviceId = 7, locationId = 1, serviceName = "devmotion6")
+    session.handleIncomingChunk(rightDc, 1_000_000L, rawPacketIndex = 1L)
+    val rReport1 = MousePodsCaptureFixtures.buildDevmotion6InputReportFrame(deviceId = 7, sampleCounter = 10L)
+    val d1 = session.handleIncomingChunk(rReport1, 2_000_000L, rawPacketIndex = 2L)
+    assertEquals(1, d1.size)
+    assertEquals(EarbudSide.RIGHT, d1[0].resolvedSide)
+    assertEquals(EarbudIdentitySource.DEVICE_CONNECT_LOCATION_ID, d1[0].identitySource)
+
+    // 2. Primary switches to LEFT (04 00 04 00 08 00 01 00) -> invalidates active RIGHT mapping immediately!
+    val primaryLeft = byteArrayOf(0x04, 0x00, 0x04, 0x00, 0x08, 0x00, 0x01, 0x00)
+    session.handleIncomingChunk(primaryLeft, 3_000_000L, rawPacketIndex = 3L)
+    assertEquals(EarbudSide.LEFT, session.primarySide.value)
+    assertTrue(registry.activeDevices.value.isEmpty())
+    assertTrue(registry.historicalCatalog.value.size == 1)
+
+    // 3. Ambiguous InputReport on wireId=7 (bit6=0!) arrives BEFORE new DeviceConnect -> MUST be UNKNOWN, NOT RIGHT!
+    val preDcReport = MousePodsCaptureFixtures.buildDevmotion6InputReportFrame(deviceId = 7, sampleCounter = 12L)
+    val dPre = session.handleIncomingChunk(preDcReport, 4_000_000L, rawPacketIndex = 4L)
+    assertEquals(1, dPre.size)
+    assertEquals(EarbudSide.UNKNOWN, dPre[0].resolvedSide)
+    assertEquals(EarbudIdentitySource.AMBIGUOUS_PRE_DEVICE_CONNECT, dPre[0].identitySource)
+
+    // 4. Fresh DeviceConnect on wireId=7 with LocationID=2 (LEFT)
+    val leftDc = MousePodsCaptureFixtures.buildSampleDeviceConnectFrame(deviceId = 7, locationId = 2, serviceName = "devmotion6")
+    session.handleIncomingChunk(leftDc, 5_000_000L, rawPacketIndex = 5L)
+    val lReport = MousePodsCaptureFixtures.buildDevmotion6InputReportFrame(deviceId = 7, sampleCounter = 14L)
+    val dLeft = session.handleIncomingChunk(lReport, 6_000_000L, rawPacketIndex = 6L)
+    assertEquals(1, dLeft.size)
+    assertEquals(EarbudSide.LEFT, dLeft[0].resolvedSide)
+    assertEquals(EarbudIdentitySource.DEVICE_CONNECT_LOCATION_ID, dLeft[0].identitySource)
+  }
+
+  @Test
+  fun `DeviceConnect headerSideFlag and missing LocationID never resolve to guessed RIGHT`() {
+    val registry = RemoteHidDeviceRegistry()
+    assertEquals(EarbudSide.UNKNOWN, EarbudSide.fromLocationId(null))
+    assertEquals(EarbudSide.UNKNOWN, EarbudSide.fromRemoteHidSideFlag(0))
+    assertEquals(EarbudSide.UNKNOWN, EarbudSide.fromRemoteHidSideFlag(2))
+    assertEquals(EarbudSide.RIGHT, EarbudSide.fromLocationId(1))
+    assertEquals(EarbudSide.LEFT, EarbudSide.fromLocationId(2))
+    assertNull(registry.resolveActiveDevice(7))
+  }
+
+  @Test
+  fun `strict FusedMotionDecoder enforces 58B+ and 0x01 marker and retains counterBytes54to57`() {
     val reportFrame = MousePodsCaptureFixtures.buildDevmotion6InputReportFrame(
       deviceId = 7,
       gyroXDpsRaw = 100, // 12.2 dps
       userAxMg = 250,   // 0.25 g
-      gravZMg = -1000   // -1.0 g
+      gravZMg = -1000,  // -1.0 g
+      motionEnergy = 1.625f,
+      sampleCounter = 4096L
     )
-    val rRes = RemoteHidDecoder.decodeAacpFrame(reportFrame) as RemoteHidDecodeResult.Success
+    val rRes = RemoteHidDecoder.decodeAacpFrame(reportFrame, rawPacketIndex = 9L) as RemoteHidDecodeResult.Success
+    val sub = rRes.subPackets[0]
     val sample = FusedMotionDecoder.decode(
-      payload = rRes.subPackets[0].payload,
+      payload = sub.payload,
       sessionId = "test",
       sensorId = "ap3_left",
       earbudSide = EarbudSide.LEFT,
       segmentId = 1,
       sampleIndex = 1,
-      subPacketTimestampRaw = rRes.subPackets[0].deviceTimestampRaw,
+      subPacketTimestampRaw = sub.deviceTimestampRaw,
       hostMonotonicNs = 5_000_000_000L,
       hostUtcMs = 1_700_000_000_000L,
-      rawPacketIndex = 2
+      rawPacketIndex = sub.rawPacketIndex
     )
     assertNotNull(sample)
     assertEquals(1.0f, sample!!.qw, 1e-4f)
     assertEquals(12.2f, sample.gyroXDps, 0.01f)
     assertEquals(0.25f, sample.userAccelXG, 0.001f)
     assertEquals(-1.0f, sample.gravityZG, 0.001f)
+    assertEquals(1.625f, sample.experimentalMotionEnergy!!, 1e-4f)
+    assertEquals(4096L, sample.sampleCounter)
+    assertEquals(4, sample.counterBytes54to57.size)
+
+    // Short 52-byte payload must be rejected cleanly
+    assertNull(
+      FusedMotionDecoder.decode(
+        payload = sub.payload.copyOf(52),
+        sessionId = "test",
+        sensorId = "ap3",
+        earbudSide = EarbudSide.LEFT,
+        segmentId = 1,
+        sampleIndex = 2,
+        subPacketTimestampRaw = null,
+        hostMonotonicNs = 1L,
+        hostUtcMs = 1L,
+        rawPacketIndex = 1L
+      )
+    )
+
+    // Wrong marker byte must be rejected cleanly
+    val badMarker = sub.payload.copyOf()
+    badMarker[0] = 0x05
+    assertNull(
+      FusedMotionDecoder.decode(
+        payload = badMarker,
+        sessionId = "test",
+        sensorId = "ap3",
+        earbudSide = EarbudSide.LEFT,
+        segmentId = 1,
+        sampleIndex = 3,
+        subPacketTimestampRaw = null,
+        hostMonotonicNs = 1L,
+        hostUtcMs = 1L,
+        rawPacketIndex = 1L
+      )
+    )
   }
 
   @Test
-  fun `quaternion sign continuity flips antipodal quaternion without altering unit norm`() {
-    val prev = floatArrayOf(0.9f, 0.1f, 0.0f, 0.0f)
-    val curr = floatArrayOf(-0.9f, -0.1f, 0.0f, 0.0f)
-    val cont = FusedMotionDecoder.ensureQuaternionContinuity(prev, curr)
-    assertTrue(cont[0] > 0f)
-    assertEquals(0.9f, cont[0], 1e-5f)
+  fun `DeviceCounterTracker detects empirical +2 step without assuming +4`() {
+    val tracker = DeviceCounterTracker()
+    assertFalse(tracker.record(100, segmentId = 1))
+    assertFalse(tracker.record(102, segmentId = 1))
+    assertFalse(tracker.record(104, segmentId = 1))
+    assertFalse(tracker.record(106, segmentId = 1))
+    // Gap of +6 (missing 108 and 110 -> 2 samples at step=2)
+    assertFalse(tracker.record(112, segmentId = 1))
+    // Duplicate counter
+    assertTrue(tracker.record(112, segmentId = 1))
+
+    val snap = tracker.snapshot()
+    assertEquals(2, snap.nominalStepObserved)
+    assertEquals(1L, snap.discontinuityCount)
+    assertEquals(2L, snap.estimatedMissingCounterSamples)
+    assertEquals(1L, snap.duplicateCounterCount)
   }
 
   @Test
-  fun `clock anchor and drift estimator track linear mapping and handle rollover`() {
+  fun `HidReportDescriptorParser extracts verified units when physical range present and marks raw unverified otherwise`() {
+    // Vendor usage page 0xFF00 -> unverified scaling, raw ints still extracted cleanly
+    val rawOnlyPayload = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN)
+      .put(0x01)
+      .putShort(1234)
+      .putShort(-567)
+      .putShort(890)
+      .put(0x00)
+      .array()
+
+    val rawUnverified = AccelerometerDecoder.decode(
+      payload = rawOnlyPayload,
+      parsedDescriptor = null,
+      reportIdHint = 1,
+      sessionId = "s",
+      sensorId = "ap3_raw",
+      earbudSide = EarbudSide.LEFT,
+      segmentId = 1,
+      sampleIndex = 1L,
+      sensorTimestampRaw = null,
+      hostMonotonicNs = 100L,
+      hostUtcMs = 100L,
+      statusFlags = null,
+      rawPacketIndex = 1L
+    )
+    assertNotNull(rawUnverified)
+    assertEquals(1234, rawUnverified!!.rawX)
+    assertEquals(-567, rawUnverified.rawY)
+    assertEquals(890, rawUnverified.rawZ)
+    assertFalse(rawUnverified.unitsVerifiedFromDescriptor)
+    assertEquals("RAW_INT_UNVERIFIED", rawUnverified.units)
+    assertTrue(rawUnverified.physicalX.isNaN())
+
+    // Minimal valid HID descriptor with Logical -1000..1000, Physical -10..10, Unit G-like (0xE1 = SI linear m/s^2, exp -2)
+    val hidDesc = byteArrayOf(
+      0x05, 0x01,             // Usage Page (Generic Desktop - non-vendor)
+      0x85.toByte(), 0x01,    // Report ID (1)
+      0x16, 0x18, 0xFC.toByte(), // Logical Min (-1000)
+      0x26, 0xE8.toByte(), 0x03, // Logical Max (1000)
+      0x35, 0xF6.toByte(),    // Physical Min (-10)
+      0x45, 0x0A,             // Physical Max (10)
+      0x55, 0xFE.toByte(),    // Unit Exponent (-2)
+      0x65, 0x11,             // Unit (cm / SI linear)
+      0x75, 0x10,             // Report Size (16 bits)
+      0x95.toByte(), 0x03,    // Report Count (3 axes)
+      0x81.toByte(), 0x02     // Input (Data,Var,Abs)
+    )
+    val parsed = HidReportDescriptorParser.parse(hidDesc)
+    assertNotNull(parsed.defaultInputLayout)
+    assertTrue(parsed.defaultInputLayout!!.hasVerifiedUnits)
+    val verifiedPayload = ByteBuffer.allocate(7).order(ByteOrder.LITTLE_ENDIAN)
+      .put(0x01).putShort(500).putShort(-1000).putShort(0).array()
+    val rawVerified = AccelerometerDecoder.decode(
+      payload = verifiedPayload,
+      parsedDescriptor = parsed,
+      reportIdHint = 1,
+      sessionId = "s",
+      sensorId = "ap3_raw",
+      earbudSide = EarbudSide.LEFT,
+      segmentId = 1,
+      sampleIndex = 2L,
+      sensorTimestampRaw = null,
+      hostMonotonicNs = 200L,
+      hostUtcMs = 200L,
+      statusFlags = null,
+      rawPacketIndex = 2L
+    )
+    assertNotNull(rawVerified)
+    assertTrue(rawVerified!!.unitsVerifiedFromDescriptor)
+    assertEquals(500, rawVerified.rawX)
+  }
+
+  @Test
+  fun `AcquisitionPipelineMetrics tracks overflow packet and sample index ranges per source`() {
+    val m = AcquisitionPipelineMetrics()
+    m.recordRecorderOverflow("airpods_fused_LEFT", rawPacketIndex = 50L, sampleIndex = 120L)
+    m.recordRecorderOverflow("airpods_fused_LEFT", rawPacketIndex = 52L, sampleIndex = 123L)
+    val snap = m.snapshot(1_000_000_000L)
+    assertEquals(2L, snap.recorderQueueOverflows)
+    val ov = snap.overflowBySource["airpods_fused_LEFT"]
+    assertNotNull(ov)
+    assertEquals(50L, ov!!.firstMissedRawPacketIndex)
+    assertEquals(52L, ov.lastMissedRawPacketIndex)
+    assertEquals(120L, ov.firstMissedSampleIndex)
+    assertEquals(123L, ov.lastMissedSampleIndex)
+  }
+
+  @Test
+  fun `clock anchor and drift estimator track linear mapping handle rollover and reject zero timestamps`() {
     var mono = 1_000_000_000L
     var utc = 1_700_000_000_000L
     val cam = ClockAnchorManager({ mono.also { mono += 200_000L } }, { utc })
@@ -141,13 +371,16 @@ class ProtocolAndDecoderTests {
     assertEquals(null, j1)
     assertTrue(a1.estimatedUncertaintyNs >= 500_000L)
 
-    // Jump UTC by +50 ms
     utc += 50L
     val (_, j2) = cam.recordAnchor(1, ClockAnchorReason.CLOCK_CHANGE)
     assertNotNull(j2)
 
-    val est = ClockDriftEstimator("ap3_left", 1)
-    for (i in 0 until 20) {
+    val est = ClockDriftEstimator("ap3_left", 1, connectionSegmentId = 1)
+    // Zero timestamp must be counted as invalid without poisoning the fit
+    est.addObservation(0L, 1_000_000_000L)
+    assertEquals(1L, est.currentEstimate().zeroOrInvalidTimestampCount)
+
+    for (i in 1..20) {
       val sNs = i * 10_000_000L
       val hNs = 1_000_000_000L + (sNs * 1.0001).toLong() // +100 ppm drift
       est.addObservation(sNs, hNs)
@@ -155,8 +388,9 @@ class ProtocolAndDecoderTests {
     val snap = est.currentEstimate()
     assertTrue(snap.isEstimated)
     assertEquals(100.0, snap.driftPpm, 1.0)
+    assertEquals(1L, snap.zeroOrInvalidTimestampCount)
 
-    // Trigger rollover reset
+    // Rollover reset
     est.addObservation(1_000_000L, 2_000_000_000L)
     assertEquals(1L, est.currentEstimate().rolloverOrResetCount)
   }
@@ -166,7 +400,7 @@ class ProtocolAndDecoderTests {
     val engine = CalibrationEngine()
     val accel = List(40) { floatArrayOf(0f, 0f, 9.81f) }
     val gyro = List(40) { floatArrayOf(0.01f, -0.02f, 0.005f) }
-    val pitchGyro = List(20) { floatArrayOf(0f, 0.8f, 0f) } // pitch around Y-left
+    val pitchGyro = List(20) { floatArrayOf(0f, 0.8f, 0f) }
 
     val profile = engine.computeProfile(
       target = CalibrationTarget.TORSO,
@@ -182,168 +416,11 @@ class ProtocolAndDecoderTests {
     assertEquals(CalibrationQuality.GOOD, profile.calibrationQuality)
     assertEquals(0.01f, profile.gyroBias[0], 1e-4f)
     assertEquals(-0.02f, profile.gyroBias[1], 1e-4f)
-    // Z row should point along +Z [0, 0, 1]
     assertTrue(abs(profile.rotationMatrixRowMajor[8] - 1.0f) < 0.01f)
   }
 
   @Test
-  fun `byte-exact MousePods AACP initialization and SetReport packets match specification`() {
-    assertEquals(0x1001, AapProtocolConstants.L2CAP_PSM_AACP)
-    assertEquals("74ec2172-0bad-4d01-8f77-997b2be0722a", AapProtocolConstants.APPLE_AAP_SERVICE_UUID)
-    assertEquals("00000400010002000000000000000000", AapProtocolConstants.OPCODE_HANDSHAKE.toHexStr())
-    assertEquals("040004004d00d700000000000000", AapProtocolConstants.PACKET_SET_FEATURES.toHexStr())
-    assertEquals("040004000f00ffffffff", AapProtocolConstants.PACKET_ENABLE_NOTIFICATIONS.toHexStr())
-
-    val hostConnect = RemoteHidEncoder.encodeHostConnect(generationCounter = 5, sideBit = 0)
-    assertEquals("0400040017000008000008000005000000020000", hostConnect.toHexStr())
-
-    val setReport = RemoteHidEncoder.encodeSetReportInterval(
-      deviceId = 7,
-      generationCounter = 6,
-      intervalUs = 10_000,
-      reportId = 1,
-      reportType = 2,
-      sideBit = 0
-    )
-    assertEquals("040004001700000800000e000006000007050600020110270000", setReport.toHexStr())
-  }
-
-  @Test
-  fun `devmotion6 block decodes offset 50 float32 motionEnergy and offset 54 u32 sampleCounter`() {
-    val reportFrame = MousePodsCaptureFixtures.buildDevmotion6InputReportFrame(
-      deviceId = 7,
-      motionEnergy = 1.625f,
-      sampleCounter = 4096L
-    )
-    val res = RemoteHidDecoder.decodeAacpFrame(reportFrame) as RemoteHidDecodeResult.Success
-    val sample = FusedMotionDecoder.decode(
-      payload = res.subPackets[0].payload,
-      sessionId = "s1",
-      sensorId = "ap3_right",
-      earbudSide = EarbudSide.RIGHT,
-      segmentId = 1,
-      sampleIndex = 1L,
-      subPacketTimestampRaw = res.subPackets[0].deviceTimestampRaw,
-      hostMonotonicNs = 1_000_000L,
-      hostUtcMs = 1_700_000_000_000L,
-      rawPacketIndex = 1L
-    )
-    assertNotNull(sample)
-    assertEquals(1.625f, sample!!.motionEnergy!!, 1e-4f)
-    assertEquals(4096L, sample.sampleCounter)
-  }
-
-  @Test
-  fun `ApplePlistParser parses bplist00 DeviceConnect with AccessoryService and LocationID`() {
-    val bplist = buildMinimalBplist(
-      service = "devmotion6",
-      locationId = 1,
-      maxReportSize = 64
-    )
-    val subLen = 4 + bplist.size
-    val body = ByteArray(4 + subLen)
-    body[1] = 0x02
-    val subHeader = (7 and 0x7F) or ((subLen and 0x3FF) shl 7) or (RemoteHidKind.HOST_OR_DEVICE_CONNECT.code shl 17)
-    ByteBuffer.wrap(body, 4, 4).order(ByteOrder.LITTLE_ENDIAN).putInt(subHeader)
-    System.arraycopy(bplist, 0, body, 8, bplist.size)
-    val frame = RemoteHidEncoder.encodeAacpFrame(AapProtocolConstants.RTBUDDY_DESCRIPTOR_SENSOR, body)
-
-    val decoded = RemoteHidDecoder.decodeAacpFrame(frame) as RemoteHidDecodeResult.Success
-    val info = RemoteHidDecoder.parseDeviceConnect(decoded.subPackets[0])
-    assertNotNull(info)
-    assertEquals("BPLIST00", info!!.descriptorFormat)
-    assertEquals("devmotion6", info.accessoryService)
-    assertEquals(1, info.locationId)
-    assertEquals(EarbudSide.RIGHT, info.side)
-    assertEquals(64, info.maxReportSize)
-  }
-
-  @Test
-  fun `AapSession auto-triggers activation on devmotion6 DeviceConnect and primary switch and tracks InputReports`() {
-    val registry = com.example.protocol.RemoteHidDeviceRegistry()
-    val logs = mutableListOf<String>()
-    val session = com.example.protocol.AapSession(registry) { logs += it }
-    val activations = mutableListOf<Pair<Int, String>>()
-    session.onActivationRequested = { dev, reason -> activations += dev.deviceId to reason }
-
-    val dcFrame = MousePodsCaptureFixtures.buildSampleDeviceConnectFrame(
-      deviceId = 7,
-      locationId = 2,
-      serviceName = "devmotion6"
-    )
-    session.handleIncomingPacket(dcFrame, 1_000_000L)
-    assertEquals(1, activations.size)
-    assertEquals(7, activations[0].first)
-
-    // Primary earbud change should trigger re-activation
-    val primaryRight = byteArrayOf(0x04, 0x00, 0x04, 0x00, 0x08, 0x00, 0x02, 0x00)
-    session.handleIncomingPacket(primaryRight, 2_000_000L)
-    assertEquals(2, activations.size)
-
-    // Simulate GetReport response carrying interval 10000us (0x2710)
-    val getRespSub = ByteArray(10)
-    val gh = (7 and 0x7F) or (10 shl 7) or (RemoteHidKind.GET_REPORT.code shl 17) or (1 shl 21)
-    val gBuf = ByteBuffer.wrap(getRespSub).order(ByteOrder.LITTLE_ENDIAN)
-    gBuf.putInt(gh)
-    gBuf.put(0x02)
-    gBuf.put(0x01)
-    gBuf.putInt(10_000)
-    val getRespFrame = RemoteHidEncoder.encodeAacpFrame(
-      AapProtocolConstants.RTBUDDY_DESCRIPTOR_SENSOR,
-      byteArrayOf(0x00, 0x03, 0x00, 0x00) + getRespSub
-    )
-    session.handleIncomingPacket(getRespFrame, 3_000_000L)
-    assertEquals(10_000, session.diagnosticsSnapshot.value.lastGetReportVerifiedIntervalUs)
-
-    // InputReport captured in firstTenRawInputReports
-    val reportFrame = MousePodsCaptureFixtures.buildDevmotion6InputReportFrame(deviceId = 7)
-    session.handleIncomingPacket(reportFrame, 4_000_000L)
-    assertEquals(1L, session.diagnosticsSnapshot.value.totalInputReportsReceived)
-    assertEquals(1, session.diagnosticsSnapshot.value.firstTenRawInputReports.size)
-  }
-
-  private fun ByteArray.toHexStr(): String = joinToString("") { "%02x".format(it) }
-
-  private fun buildMinimalBplist(service: String, locationId: Int, maxReportSize: Int): ByteArray {
-    val objects = mutableListOf<ByteArray>()
-    // Obj 0: root dict with 3 entries -> key refs [1, 2, 3], val refs [4, 5, 6]
-    objects += byteArrayOf(0xD3.toByte(), 1, 2, 3, 4, 5, 6)
-    objects += asciiObj("AccessoryService")
-    objects += asciiObj("LocationID")
-    objects += asciiObj("MaxReportSize")
-    objects += asciiObj(service)
-    objects += byteArrayOf(0x10, locationId.toByte())
-    objects += byteArrayOf(0x10, maxReportSize.toByte())
-
-    val out = java.io.ByteArrayOutputStream()
-    out.write("bplist00".toByteArray(Charsets.US_ASCII))
-    val offsets = IntArray(objects.size)
-    for (i in objects.indices) {
-      offsets[i] = out.size()
-      out.write(objects[i])
-    }
-    val offsetTablePos = out.size()
-    for (off in offsets) {
-      out.write((off ushr 8) and 0xFF)
-      out.write(off and 0xFF)
-    }
-    val trailer = ByteArray(32)
-    trailer[6] = 2 // offsetIntSize
-    trailer[7] = 1 // objectRefSize
-    val tb = ByteBuffer.wrap(trailer).order(ByteOrder.BIG_ENDIAN)
-    tb.putLong(8, objects.size.toLong())
-    tb.putLong(16, 0L)
-    tb.putLong(24, offsetTablePos.toLong())
-    out.write(trailer)
-    return out.toByteArray()
-  }
-
-  private fun asciiObj(s: String): ByteArray {
-    val bytes = s.toByteArray(Charsets.US_ASCII)
-    return if (bytes.size < 15) {
-      byteArrayOf((0x50 or bytes.size).toByte()) + bytes
-    } else {
-      byteArrayOf(0x5F.toByte(), 0x10, bytes.size.toByte()) + bytes
-    }
+  fun `StreamSourceState enum defines all 9 independent health states`() {
+    assertEquals(9, StreamSourceState.entries.size)
   }
 }

@@ -1,6 +1,7 @@
 package com.example.sensors
 
 import android.hardware.Sensor
+import com.example.protocol.EarbudIdentitySource
 import com.example.protocol.EarbudSide
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
@@ -17,6 +18,17 @@ enum class AcquisitionProfile(val displayName: String, val description: String) 
   CUSTOM("Custom", "User-configured per-sensor sampling rates & batch latency")
 }
 
+enum class OperatingMode(val label: String, val description: String) {
+  DEEP_DIAGNOSTICS(
+    "Deep Diagnostics",
+    "Full packet monitor, hex logging, descriptor tracing & live waveform charts"
+  ),
+  SKI_ENDURANCE(
+    "Ski Endurance",
+    "Lossless binary recording with 1Hz aggregate stats, zero per-packet hex or UI churn"
+  )
+}
+
 enum class SensorSourceType {
   ANDROID_TORSO_IMU,
   AIRPODS_REMOTE_HID,
@@ -28,7 +40,9 @@ enum class DualAcquisitionMode(val label: String) {
   PHONE_ONLY("Phone Torso IMU Only"),
   PHONE_PLUS_LEFT("Phone + Left Boot (AirPod)"),
   PHONE_PLUS_RIGHT("Phone + Right Boot (AirPod)"),
-  PHONE_PLUS_DUAL("Phone + Dual Boot (Experimental)")
+  PHONE_PLUS_UNKNOWN("Phone + Unassigned AirPod"),
+  PHONE_PLUS_DUAL_CANDIDATE("Phone + Dual Candidate (Unverified)"),
+  PHONE_PLUS_DUAL("Phone + Dual Boot (Verified)")
 }
 
 enum class AirPodsStreamMode(val label: String) {
@@ -40,12 +54,20 @@ enum class AirPodsStreamMode(val label: String) {
   DUAL_COMBINED("Dual Combined (Experimental)")
 }
 
-enum class EarbudConnectionStatus(val label: String) {
-  DISCONNECTED("Disconnected"),
-  CONNECTED_WITHOUT_IMU("Connected without IMU"),
-  SINGLE_STREAM_ACTIVE("Single-stream active"),
-  DUAL_STREAM_VERIFIED("Dual-stream verified"),
-  STREAM_UNAVAILABLE("Stream unavailable")
+/**
+ * Independent per-source AirPods stream states per Acquisition Fix v2.3 Section 4.
+ * Historical sample counts remain strictly separate from active status.
+ */
+enum class StreamSourceState(val label: String) {
+  UNAVAILABLE("UNAVAILABLE"),
+  DISCOVERED("DISCOVERED"),
+  STREAM_REQUESTED("STREAM_REQUESTED"),
+  STREAM_ACTIVE("STREAM_ACTIVE"),
+  STREAM_STALE("STREAM_STALE"),
+  DISCONNECTED("DISCONNECTED"),
+  IDENTITY_UNKNOWN("IDENTITY_UNKNOWN"),
+  DUAL_CANDIDATE("DUAL_CANDIDATE"),
+  DUAL_VERIFIED("DUAL_VERIFIED")
 }
 
 data class SamplingConfig(
@@ -90,10 +112,6 @@ data class SamplingConfig(
   }
 }
 
-/**
- * Complete Android sensor metadata record per Addendum v2.1 Section 5.
- * Unavailable fields are explicitly null or marked "UNAVAILABLE".
- */
 data class SensorInventoryEntry(
   val sensorType: Int,
   val stringType: String,
@@ -116,10 +134,6 @@ data class SensorInventoryEntry(
   val available: Boolean
 )
 
-/**
- * Preserves ALL original SensorEvent.values components without truncation,
- * alongside both original SensorEvent.timestamp (ns) and callback arrival elapsedRealtimeNanos().
- */
 data class AndroidSensorSample(
   val sensorType: Int,
   val accuracy: Int,
@@ -147,7 +161,9 @@ data class AirPodsFusedSample(
   val sessionId: String,
   val sensorId: String,
   val earbudSide: EarbudSide,
-  val segmentId: Int,
+  val identitySource: EarbudIdentitySource = EarbudIdentitySource.UNRESOLVED,
+  val connectionSegmentId: Int = 1,
+  val segmentId: Int, // sensorSegmentId
   val sampleIndex: Long,
   val sensorTimestampRaw: Long?,
   val sensorTimestampNs: Long?,
@@ -166,22 +182,36 @@ data class AirPodsFusedSample(
   val gravityXG: Float,
   val gravityYG: Float,
   val gravityZG: Float,
-  val sampleCounter: Long?,
+  val sampleCounter: Long?, // u16 LE at offset 54..55 (observed counter) or null
+  val sampleCounterU32: Long? = null, // full u32 LE at offset 54..57 preserved
+  val counterBytes54to57: ByteArray = ByteArray(0),
   val motionState: Int?,
-  val motionEnergy: Float?,
+  val experimentalMotionEnergy: Float?,
   val qualityFlags: Int,
   val rawPacketIndex: Long,
+  val subPacketIndex: Int = 0,
+  val generationCounter: Int = 0,
+  val wireDeviceId: Int = 7,
+  val rawSideBit: Int = 0,
+  val headerSideFlag: Int = 0,
   val decoderVersion: String,
   val isValid: Boolean,
   val originalReport: ByteArray
 ) {
+  val motionEnergy: Float? get() = experimentalMotionEnergy
+
   override fun equals(other: Any?): Boolean {
     if (this === other) return true
     if (other !is AirPodsFusedSample) return false
-    return sampleIndex == other.sampleIndex && sensorId == other.sensorId && hostMonotonicNs == other.hostMonotonicNs
+    return sampleIndex == other.sampleIndex &&
+      sensorId == other.sensorId &&
+      hostMonotonicNs == other.hostMonotonicNs &&
+      rawPacketIndex == other.rawPacketIndex &&
+      subPacketIndex == other.subPacketIndex
   }
 
-  override fun hashCode(): Int = 31 * sensorId.hashCode() + sampleIndex.hashCode()
+  override fun hashCode(): Int =
+    31 * (31 * sensorId.hashCode() + sampleIndex.hashCode()) + rawPacketIndex.hashCode()
 }
 
 data class AirPodsRawSample(
@@ -189,7 +219,9 @@ data class AirPodsRawSample(
   val sensorId: String,
   val streamKind: String, // "accel" or "gyro"
   val earbudSide: EarbudSide,
-  val segmentId: Int,
+  val identitySource: EarbudIdentitySource = EarbudIdentitySource.UNRESOLVED,
+  val connectionSegmentId: Int = 1,
+  val segmentId: Int, // sensorSegmentId
   val sampleIndex: Long,
   val sensorTimestampRaw: Long?,
   val hostMonotonicNs: Long,
@@ -197,21 +229,32 @@ data class AirPodsRawSample(
   val rawX: Int,
   val rawY: Int,
   val rawZ: Int,
-  val physicalX: Float,
+  val additionalRawInts: IntArray = IntArray(0),
+  val physicalX: Float, // NaN when units are NOT verified from HID descriptor
   val physicalY: Float,
   val physicalZ: Float,
   val units: String,
+  val unitsVerifiedFromDescriptor: Boolean = false,
+  val layoutSource: String = "UNVERIFIED",
   val statusFlags: Int?,
   val rawPacketIndex: Long,
+  val subPacketIndex: Int = 0,
+  val generationCounter: Int = 0,
+  val wireDeviceId: Int = 0,
   val originalReport: ByteArray
 ) {
   override fun equals(other: Any?): Boolean {
     if (this === other) return true
     if (other !is AirPodsRawSample) return false
-    return sampleIndex == other.sampleIndex && streamKind == other.streamKind && sensorId == other.sensorId
+    return sampleIndex == other.sampleIndex &&
+      streamKind == other.streamKind &&
+      sensorId == other.sensorId &&
+      rawPacketIndex == other.rawPacketIndex &&
+      subPacketIndex == other.subPacketIndex
   }
 
-  override fun hashCode(): Int = 31 * streamKind.hashCode() + sampleIndex.hashCode()
+  override fun hashCode(): Int =
+    31 * (31 * streamKind.hashCode() + sampleIndex.hashCode()) + rawPacketIndex.hashCode()
 }
 
 data class StreamHealthStats(
@@ -225,12 +268,14 @@ data class StreamHealthStats(
   val medianIntervalMs: Double = 0.0,
   val p95JitterMs: Double = 0.0,
   val p99JitterMs: Double = 0.0,
+  val maxIntervalMs: Double = 0.0,
   val missingEstimate: Long = 0L,
   val duplicateCount: Long = 0L,
   val dataGapCount: Long = 0L,
   val longestGapMs: Double = 0.0,
   val packetErrors: Long = 0L,
-  val uptimeMs: Long = 0L
+  val uptimeMs: Long = 0L,
+  val lastSampleArrivalNs: Long = 0L
 )
 
 interface SensorSource {

@@ -5,6 +5,8 @@ import com.example.recording.SessionEvent
 import com.example.recording.SessionMetadata
 import com.example.sensors.AcquisitionProfile
 import com.example.sensors.DualAcquisitionMode
+import com.example.sensors.OperatingMode
+import com.example.sensors.PipelineMetricsSnapshot
 import com.example.sensors.SamplingConfig
 import com.example.sensors.SensorInventoryEntry
 import com.example.sensors.StreamHealthStats
@@ -56,6 +58,7 @@ object JsonSerializer {
     appendLine("""  "android_release": ${escape(m.androidRelease)},""")
     appendLine("""  "android_build": ${escape(m.androidBuild)},""")
     appendLine("""  "acquisition_profile": ${escape(m.acquisitionProfile.name)},""")
+    appendLine("""  "operating_mode": ${escape(m.operatingMode.name)},""")
     appendLine("""  "dual_mode": ${escape(m.dualMode.name)},""")
     appendLine("""  "sampling_config": {""")
     appendLine("""    "accelerometer_hz": ${m.samplingConfig.accelerometerHz},""")
@@ -107,6 +110,10 @@ object JsonSerializer {
       DualAcquisitionMode.valueOf((map["dual_mode"] as? String) ?: "PHONE_ONLY")
     }.getOrDefault(DualAcquisitionMode.PHONE_ONLY)
 
+    val opMode = runCatching {
+      OperatingMode.valueOf((map["operating_mode"] as? String) ?: "DEEP_DIAGNOSTICS")
+    }.getOrDefault(OperatingMode.DEEP_DIAGNOSTICS)
+
     val sampling = SamplingConfig(
       profile = profile,
       accelerometerHz = (sc["accelerometer_hz"] as? Number)?.toInt() ?: 100,
@@ -136,8 +143,9 @@ object JsonSerializer {
       androidRelease = (map["android_release"] as? String) ?: "Unknown",
       androidBuild = (map["android_build"] as? String) ?: "Unknown",
       appVersion = (map["app_version"] as? String) ?: "2.1.0",
-      schemaVersion = (map["schema_version"] as? String) ?: "apex_ski_v2.1",
+      schemaVersion = (map["schema_version"] as? String) ?: "apex_ski_v2.3",
       acquisitionProfile = profile,
+      operatingMode = opMode,
       samplingConfig = sampling,
       dualMode = dualMode,
       skiModel = (eq["ski_model"] as? String) ?: "",
@@ -220,18 +228,56 @@ object JsonSerializer {
     decoderErrors: Long,
     streamStats: List<StreamHealthStats>,
     syncEstimates: List<SyncEstimate>,
-    missingStreamsDocumented: List<String>
+    missingStreamsDocumented: List<String>,
+    operatingMode: OperatingMode = OperatingMode.DEEP_DIAGNOSTICS,
+    pipelineMetrics: PipelineMetricsSnapshot? = null
   ): String = buildString {
     appendLine("{")
     appendLine("""  "session_id": ${escape(sessionId)},""")
+    appendLine("""  "operating_mode": ${escape(operatingMode.name)},""")
     appendLine("""  "duration_ms": $durationMs,""")
     appendLine("""  "queue_overflows": $queueOverflows,""")
     appendLine("""  "decoder_errors": $decoderErrors,""")
+    if (pipelineMetrics != null) {
+      appendLine("""  "pipeline_9_stage_metrics": {""")
+      appendLine("""    "stage_1_raw_socket_reads": ${pipelineMetrics.stage1RawSocketReads},""")
+      appendLine("""    "stage_2_raw_bytes_received": ${pipelineMetrics.stage2RawBytesReceived},""")
+      appendLine("""    "stage_3_reassembled_aacp_frames": ${pipelineMetrics.stage3ReassembledAacpFrames},""")
+      appendLine("""    "stage_4_remote_hid_input_reports": ${pipelineMetrics.stage4RemoteHidInputReports},""")
+      appendLine("""    "stage_5_valid_decoded_samples": ${pipelineMetrics.stage5ValidDecodedSamples},""")
+      appendLine("""    "stage_6_samples_dispatched": ${pipelineMetrics.stage6SamplesDispatched},""")
+      appendLine("""    "stage_7_samples_accepted_by_recorder_queue": ${pipelineMetrics.stage7SamplesAcceptedByRecorderQueue},""")
+      appendLine("""    "stage_8_samples_written_to_storage": ${pipelineMetrics.stage8SamplesWrittenToStorage},""")
+      appendLine("""    "stage_9_samples_delivered_to_ui": ${pipelineMetrics.stage9SamplesDeliveredToUi},""")
+      appendLine("""    "recorder_queue_overflows": ${pipelineMetrics.recorderQueueOverflows},""")
+      appendLine("""    "ui_telemetry_drops": ${pipelineMetrics.uiTelemetryDrops},""")
+      appendLine("""    "parser_errors": ${pipelineMetrics.parserErrors},""")
+      appendLine("""    "duplicate_reports": ${pipelineMetrics.duplicateReports},""")
+      appendLine("""    "stale_events": ${pipelineMetrics.staleEvents},""")
+      appendLine("""    "reconnect_count": ${pipelineMetrics.reconnectCount},""")
+      appendLine("""    "storage_bytes_written": ${pipelineMetrics.storageBytesWritten},""")
+      appendLine("""    "recording_throughput_samples_per_sec": ${numOrNull(pipelineMetrics.recordingThroughputSamplesPerSec)},""")
+      appendLine("""    "recording_throughput_bytes_per_sec": ${numOrNull(pipelineMetrics.recordingThroughputBytesPerSec)},""")
+      appendLine("""    "host_arrival_interval_ms": {"actual_hz": ${numOrNull(pipelineMetrics.hostArrivalIntervals.actualHz)}, "mean": ${numOrNull(pipelineMetrics.hostArrivalIntervals.meanMs)}, "median": ${numOrNull(pipelineMetrics.hostArrivalIntervals.medianMs)}, "p95": ${numOrNull(pipelineMetrics.hostArrivalIntervals.p95Ms)}, "p99": ${numOrNull(pipelineMetrics.hostArrivalIntervals.p99Ms)}, "max": ${numOrNull(pipelineMetrics.hostArrivalIntervals.maxMs)}},""")
+      appendLine("""    "device_timestamp_interval_ms": {"actual_hz": ${numOrNull(pipelineMetrics.deviceTimestampIntervals.actualHz)}, "mean": ${numOrNull(pipelineMetrics.deviceTimestampIntervals.meanMs)}, "median": ${numOrNull(pipelineMetrics.deviceTimestampIntervals.medianMs)}, "p95": ${numOrNull(pipelineMetrics.deviceTimestampIntervals.p95Ms)}, "p99": ${numOrNull(pipelineMetrics.deviceTimestampIntervals.p99Ms)}, "max": ${numOrNull(pipelineMetrics.deviceTimestampIntervals.maxMs)}},""")
+      val ca = pipelineMetrics.counterAnalysis
+      val histStr = ca.stepHistogram.entries.sortedBy { it.key }.joinToString(", ") { "\"${it.key}\": ${it.value}" }
+      appendLine("""    "empirical_counter_analysis": {"total_transitions": ${ca.totalTransitions}, "nominal_step_observed": ${ca.nominalStepObserved ?: "null"}, "discontinuity_count": ${ca.discontinuityCount}, "estimated_missing_samples": ${ca.estimatedMissingCounterSamples}, "wrap_count": ${ca.wrapCount}, "duplicate_counter_count": ${ca.duplicateCounterCount}, "step_histogram": {$histStr}},""")
+      val ovList = pipelineMetrics.overflowBySource.values.toList()
+      append("""    "overflow_by_source": [""")
+      ovList.forEachIndexed { i, ov ->
+        if (i > 0) append(", ")
+        append("""{"source": ${escape(ov.source)}, "overflow_count": ${ov.overflowCount}, "first_raw_packet_index": ${ov.firstMissedRawPacketIndex ?: "null"}, "last_raw_packet_index": ${ov.lastMissedRawPacketIndex ?: "null"}, "first_sample_index": ${ov.firstMissedSampleIndex ?: "null"}, "last_sample_index": ${ov.lastMissedSampleIndex ?: "null"}}""")
+      }
+      appendLine("]")
+      appendLine("""  },""")
+    }
     appendLine("""  "streams": [""")
     streamStats.forEachIndexed { idx, s ->
       appendLine("    {")
       appendLine("""      "stream_name": ${escape(s.streamName)},""")
       appendLine("""      "available": ${s.isAvailable},""")
+      appendLine("""      "active": ${s.isActive},""")
       appendLine("""      "requested_hz": ${numOrNull(s.requestedHz)},""")
       appendLine("""      "actual_hz": ${numOrNull(s.actualHz)},""")
       appendLine("""      "sample_count": ${s.sampleCount},""")
@@ -239,6 +285,7 @@ object JsonSerializer {
       appendLine("""      "median_interval_ms": ${numOrNull(s.medianIntervalMs)},""")
       appendLine("""      "p95_jitter_ms": ${numOrNull(s.p95JitterMs)},""")
       appendLine("""      "p99_jitter_ms": ${numOrNull(s.p99JitterMs)},""")
+      appendLine("""      "max_interval_ms": ${numOrNull(s.maxIntervalMs)},""")
       appendLine("""      "missing_estimate": ${s.missingEstimate},""")
       appendLine("""      "duplicate_count": ${s.duplicateCount},""")
       appendLine("""      "data_gap_count": ${s.dataGapCount},""")
@@ -253,8 +300,10 @@ object JsonSerializer {
     syncEstimates.forEachIndexed { idx, est ->
       appendLine("    {")
       appendLine("""      "source_id": ${escape(est.sourceId)},""")
+      appendLine("""      "connection_segment_id": ${est.connectionSegmentId},""")
       appendLine("""      "segment_id": ${est.segmentId},""")
       appendLine("""      "sample_count": ${est.sampleCount},""")
+      appendLine("""      "zero_or_invalid_timestamp_count": ${est.zeroOrInvalidTimestampCount},""")
       appendLine("""      "slope_a": ${numOrNull(est.slopeA)},""")
       appendLine("""      "offset_b_ns": ${numOrNull(est.offsetBNs)},""")
       appendLine("""      "drift_ppm": ${numOrNull(est.driftPpm)},""")

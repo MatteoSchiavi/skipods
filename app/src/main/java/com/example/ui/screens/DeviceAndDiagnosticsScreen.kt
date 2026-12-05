@@ -3,6 +3,8 @@ package com.example.ui.screens
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -14,6 +16,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.Button
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.SegmentedButton
@@ -24,7 +27,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -35,6 +37,7 @@ import com.example.bluetooth.TransportBlocker
 import com.example.bluetooth.TransportConnectionState
 import com.example.protocol.AapProtocolConstants
 import com.example.protocol.ExactDiagnosticStage
+import com.example.sensors.OperatingMode
 import com.example.ui.ApexSkiViewModel
 import com.example.ui.theme.AlpineMint
 import com.example.ui.theme.BlockerCoral
@@ -42,8 +45,9 @@ import com.example.ui.theme.GlacierCyan
 import com.example.ui.theme.MistGray
 import com.example.ui.theme.MonoMetricStyle
 import com.example.ui.theme.SignalAmber
-import kotlinx.coroutines.launch
+import java.util.Locale
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun DeviceAndDiagnosticsScreen(
   viewModel: ApexSkiViewModel,
@@ -51,10 +55,10 @@ fun DeviceAndDiagnosticsScreen(
   onRequestBluetoothPermission: () -> Unit,
   modifier: Modifier = Modifier
 ) {
-  var subTab by remember { mutableIntStateOf(0) } // 0 = Device Manager (Screen A), 1 = Diagnostics (Screen G)
+  val subTabState = remember { mutableIntStateOf(0) } // 0 = Device & Lab, 1 = Pipeline & Diagnostics
+  var subTab by subTabState
   BackHandler(enabled = subTab == 1) { subTab = 0 }
 
-  val scope = rememberCoroutineScope()
   val paired by viewModel.pairedDevices.collectAsStateWithLifecycle()
   val selected by viewModel.selectedDevice.collectAsStateWithLifecycle()
   val diag by viewModel.transportDiagnostics.collectAsStateWithLifecycle()
@@ -62,16 +66,29 @@ fun DeviceAndDiagnosticsScreen(
   val aapDiag by viewModel.aapDiagnostics.collectAsStateWithLifecycle()
   val battery by viewModel.batteryNotification.collectAsStateWithLifecycle()
   val primarySide by viewModel.primarySide.collectAsStateWithLifecycle()
-  val virtualDevices by viewModel.virtualDevices.collectAsStateWithLifecycle()
+  val activeDevices by viewModel.virtualDevices.collectAsStateWithLifecycle()
+  val historicalDevices by viewModel.historicalDevices.collectAsStateWithLifecycle()
   val logs by viewModel.protocolLogs.collectAsStateWithLifecycle()
   val packets by viewModel.packetMonitor.collectAsStateWithLifecycle()
   val anchors by viewModel.clockAnchors.collectAsStateWithLifecycle()
   val replayResult by viewModel.replayResult.collectAsStateWithLifecycle()
   val decoderErrors by viewModel.decoderErrors.collectAsStateWithLifecycle()
+
+  val operatingMode by viewModel.operatingMode.collectAsStateWithLifecycle()
+  val pipe by viewModel.pipelineSnapshot.collectAsStateWithLifecycle()
+  val experimentSummary by viewModel.experimentSummary.collectAsStateWithLifecycle()
+  val benchmark by viewModel.benchmarkResult.collectAsStateWithLifecycle()
+  val freshnessMs by viewModel.freshnessTimeoutMs.collectAsStateWithLifecycle()
+  val dualNote by viewModel.dualIndependenceNote.collectAsStateWithLifecycle()
+
+  val leftStatus by viewModel.leftStatus.collectAsStateWithLifecycle()
+  val rightStatus by viewModel.rightStatus.collectAsStateWithLifecycle()
+  val unknownStatus by viewModel.unknownStatus.collectAsStateWithLifecycle()
   val leftStats by viewModel.leftStats.collectAsStateWithLifecycle()
   val rightStats by viewModel.rightStats.collectAsStateWithLifecycle()
+  val unknownStats by viewModel.unknownStats.collectAsStateWithLifecycle()
 
-  val exactStage = remember(diag, aapState, aapDiag, virtualDevices) {
+  val exactStage = remember(diag, aapState, aapDiag, activeDevices) {
     viewModel.diagnoseExactStage()
   }
 
@@ -86,13 +103,13 @@ fun DeviceAndDiagnosticsScreen(
         onClick = { subTab = 0 },
         shape = SegmentedButtonDefaults.itemShape(0, 2),
         modifier = Modifier.testTag("devices_manager_tab")
-      ) { Text("AirPods BT (M0)") }
+      ) { Text("BT & Lab") }
       SegmentedButton(
         selected = subTab == 1,
         onClick = { subTab = 1 },
         shape = SegmentedButtonDefaults.itemShape(1, 2),
         modifier = Modifier.testTag("devices_diagnostics_tab")
-      ) { Text("Diagnostics") }
+      ) { Text("Pipeline & Logs") }
     }
 
     LazyColumn(
@@ -121,6 +138,7 @@ fun DeviceAndDiagnosticsScreen(
           }
         }
 
+        // Operating Mode & Transport Connection Card
         item {
           Column(modifier = Modifier.widthIn(max = 680.dp)) {
             InstrumentCard {
@@ -129,7 +147,7 @@ fun DeviceAndDiagnosticsScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
               ) {
-                Text("M0 Transport & AAP Status", style = MaterialTheme.typography.titleMedium)
+                Text("Operating Mode & Transport", style = MaterialTheme.typography.titleMedium)
                 val pillColor = when (diag.state) {
                   TransportConnectionState.CONNECTED -> AlpineMint
                   TransportConnectionState.BLOCKED, TransportConnectionState.ERROR -> BlockerCoral
@@ -138,6 +156,18 @@ fun DeviceAndDiagnosticsScreen(
                 }
                 StatusPill(diag.state.name, pillColor)
               }
+
+              FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OperatingMode.entries.forEach { mode ->
+                  FilterChip(
+                    selected = operatingMode == mode,
+                    onClick = { viewModel.setOperatingMode(mode) },
+                    label = { Text(mode.label) },
+                    modifier = Modifier.testTag("opmode_${mode.name.lowercase(Locale.US)}")
+                  )
+                }
+              }
+              Text(operatingMode.description, style = MaterialTheme.typography.bodyMedium, color = MistGray)
 
               Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 MetricCell("AAP State", aapState.name, Modifier.weight(1f), GlacierCyan)
@@ -151,14 +181,12 @@ fun DeviceAndDiagnosticsScreen(
               }
 
               Text(
-                "Socket: ${diag.socketTypeLabel} | PSM 0x${diag.psm.toString(16)} | isConnected=${diag.socketConnected}",
+                "Socket: ${diag.socketTypeLabel} | PSM 0x${diag.psm.toString(16)} | API: ${diag.apiMethodUsed}",
                 style = MaterialTheme.typography.labelSmall,
                 color = GlacierCyan
               )
-              Text("API Probe: ${diag.apiMethodUsed}", style = MaterialTheme.typography.labelSmall, color = MistGray)
-              Text("Constructor: ${diag.selectedConstructorSignature}", style = MaterialTheme.typography.labelSmall, color = MistGray)
               Text(
-                "Pipeline Stage: ${exactStage.label}",
+                "Pipeline Stage: ${exactStage.label} | ConnSeg=${aapDiag.connectionSegmentId} SensorSeg=${aapDiag.sensorSegmentId}",
                 style = MaterialTheme.typography.labelSmall,
                 color = when (exactStage) {
                   ExactDiagnosticStage.STREAMING_LIVE -> AlpineMint
@@ -189,7 +217,7 @@ fun DeviceAndDiagnosticsScreen(
                   onClick = { viewModel.connectionManager.connectAndRunM0Diagnostic() },
                   enabled = selected != null,
                   modifier = Modifier.testTag("run_m0_diagnostic_button")
-                ) { Text("Run M0 Connect") }
+                ) { Text("Connect L2CAP") }
                 OutlinedButton(
                   onClick = { viewModel.connectionManager.disconnect() },
                   enabled = diag.state == TransportConnectionState.CONNECTED
@@ -198,24 +226,94 @@ fun DeviceAndDiagnosticsScreen(
                   onClick = { viewModel.connectionManager.refreshPairedDevices() }
                 ) { Text("Refresh") }
               }
-
-              if (diag.state == TransportConnectionState.CONNECTED) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                  Button(onClick = { scope.launch { viewModel.connectionManager.startImuStream(100) } }) {
-                    Text("Activate devmotion6")
-                  }
-                  OutlinedButton(onClick = { scope.launch { viewModel.connectionManager.startRawAccelGyroFallback(100) } }) {
-                    Text("Raw Accel/Gyro")
-                  }
-                  OutlinedButton(onClick = { scope.launch { viewModel.connectionManager.stopImuStream() } }) {
-                    Text("Stop IMU")
-                  }
-                }
-              }
             }
           }
         }
 
+        // Hardware Test Interface (Section 13)
+        item {
+          Column(modifier = Modifier.widthIn(max = 680.dp)) {
+            InstrumentCard {
+              Text("Hardware Test Lab (v2.3)", style = MaterialTheme.typography.titleMedium)
+              FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+              ) {
+                Button(
+                  onClick = { viewModel.startFusedMotion(100) },
+                  enabled = diag.state == TransportConnectionState.CONNECTED,
+                  modifier = Modifier.testTag("lab_start_fused_button")
+                ) { Text("Start Fused 100Hz") }
+                OutlinedButton(
+                  onClick = { viewModel.startRawAccel(100) },
+                  enabled = diag.state == TransportConnectionState.CONNECTED,
+                  modifier = Modifier.testTag("lab_start_raw_accel_button")
+                ) { Text("Start Raw Accel") }
+                OutlinedButton(
+                  onClick = { viewModel.startRawGyro(100) },
+                  enabled = diag.state == TransportConnectionState.CONNECTED,
+                  modifier = Modifier.testTag("lab_start_raw_gyro_button")
+                ) { Text("Start Raw Gyro") }
+                OutlinedButton(
+                  onClick = { viewModel.stopAllStreams() },
+                  enabled = diag.state == TransportConnectionState.CONNECTED,
+                  modifier = Modifier.testTag("lab_stop_all_button")
+                ) { Text("Stop All") }
+                OutlinedButton(
+                  onClick = { viewModel.testLeftEarbud() },
+                  enabled = diag.state == TransportConnectionState.CONNECTED,
+                  modifier = Modifier.testTag("lab_test_left_button")
+                ) { Text("Test Left") }
+                OutlinedButton(
+                  onClick = { viewModel.testRightEarbud() },
+                  enabled = diag.state == TransportConnectionState.CONNECTED,
+                  modifier = Modifier.testTag("lab_test_right_button")
+                ) { Text("Test Right") }
+                OutlinedButton(
+                  onClick = { viewModel.testSimultaneousStreams() },
+                  enabled = diag.state == TransportConnectionState.CONNECTED,
+                  modifier = Modifier.testTag("lab_test_simultaneous_button")
+                ) { Text("Test Simultaneous") }
+                OutlinedButton(
+                  onClick = { viewModel.runThroughputBenchmark(10) },
+                  enabled = diag.state == TransportConnectionState.CONNECTED && !benchmark.running,
+                  modifier = Modifier.testTag("lab_benchmark_button")
+                ) { Text(if (benchmark.running) "Benchmarking..." else "10s Benchmark") }
+                OutlinedButton(
+                  onClick = { viewModel.exportDiagnosticBundle() },
+                  modifier = Modifier.testTag("lab_export_bundle_button")
+                ) { Text("Export Bundle") }
+              }
+
+              Text("Experiment: $experimentSummary", style = MaterialTheme.typography.labelSmall, color = GlacierCyan)
+              if (benchmark.running || benchmark.completed) {
+                Text("Benchmark: ${benchmark.summary}", style = MonoMetricStyle, color = AlpineMint)
+              }
+
+              Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                MetricCell("L State", leftStatus.label, Modifier.weight(1f), streamSourceColor(leftStatus))
+                MetricCell("R State", rightStatus.label, Modifier.weight(1f), streamSourceColor(rightStatus))
+                MetricCell("Unk State", unknownStatus.label, Modifier.weight(1f), streamSourceColor(unknownStatus))
+              }
+              FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.Center) {
+                Text("Freshness timeout:", style = MaterialTheme.typography.labelSmall, color = MistGray)
+                listOf(1000L, 2000L, 5000L).forEach { ms ->
+                  FilterChip(
+                    selected = freshnessMs == ms,
+                    onClick = { viewModel.setFreshnessTimeoutMs(ms) },
+                    label = { Text("${ms / 1000}s") }
+                  )
+                }
+                OutlinedButton(onClick = { viewModel.verifyDualIndependence() }) {
+                  Text("Verify Dual")
+                }
+              }
+              Text("Dual Check: $dualNote", style = MaterialTheme.typography.labelSmall, color = MistGray)
+            }
+          }
+        }
+
+        // Paired Bluetooth Devices
         item {
           Column(modifier = Modifier.widthIn(max = 680.dp)) {
             InstrumentCard {
@@ -252,70 +350,75 @@ fun DeviceAndDiagnosticsScreen(
           }
         }
       } else {
-        // Screen G — Diagnostics (Tasks 1–9)
+        // Tab 1: 9-Stage Pipeline, Loss Accounting, Active vs Historical Catalog, and Trace Logs
         item {
           Column(modifier = Modifier.widthIn(max = 680.dp)) {
             InstrumentCard {
-              Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-              ) {
-                Text("RemoteHID Acquisition Diagnosis", style = MaterialTheme.typography.titleMedium)
-                StatusPill(
-                  exactStage.name,
-                  when (exactStage) {
-                    ExactDiagnosticStage.STREAMING_LIVE -> AlpineMint
-                    ExactDiagnosticStage.SOCKET_BLOCKED, ExactDiagnosticStage.MTU_INSUFFICIENT,
-                    ExactDiagnosticStage.MTU_LIMITED_SERVICES, ExactDiagnosticStage.INPUT_REPORTS_REJECTED -> BlockerCoral
-                    else -> SignalAmber
-                  }
-                )
+              Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Text("9-Stage Pipeline & Loss Accounting", style = MaterialTheme.typography.titleMedium)
+                StatusPill(operatingMode.label, if (operatingMode == OperatingMode.SKI_ENDURANCE) AlpineMint else GlacierCyan)
               }
-              Text(exactStage.label, style = MaterialTheme.typography.bodyMedium, color = GlacierCyan)
+              Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                MetricCell("S1 Reads", "${pipe.stage1RawSocketReads}", Modifier.weight(1f))
+                MetricCell("S3 Frames", "${pipe.stage3ReassembledAacpFrames}", Modifier.weight(1f))
+                MetricCell("S4 Reports", "${pipe.stage4RemoteHidInputReports}", Modifier.weight(1f), GlacierCyan)
+              }
+              Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                MetricCell("S5 Decoded", "${pipe.stage5ValidDecodedSamples}", Modifier.weight(1f), AlpineMint)
+                MetricCell("S7 Queued", "${pipe.stage7SamplesAcceptedByRecorderQueue}", Modifier.weight(1f))
+                MetricCell("S8 Written", "${pipe.stage8SamplesWrittenToStorage}", Modifier.weight(1f), AlpineMint)
+              }
+              Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                MetricCell("S9 UI", "${pipe.stage9SamplesDeliveredToUi}", Modifier.weight(1f))
+                MetricCell(
+                  "Overflows",
+                  "${pipe.recorderQueueOverflows}",
+                  Modifier.weight(1f),
+                  if (pipe.recorderQueueOverflows > 0) BlockerCoral else AlpineMint
+                )
+                MetricCell("UI Drops", "${pipe.uiTelemetryDrops}", Modifier.weight(1f), SignalAmber)
+              }
               Text(
-                "Build: ${diag.androidBuildSummary.ifBlank { "Not connected yet" }}",
+                String.format(
+                  Locale.US,
+                  "Host: %.2f Hz (med=%.1fms P95=%.1fms P99=%.1fms max=%.1fms) | Device: %.2f Hz (med=%.1fms)",
+                  pipe.hostArrivalIntervals.actualHz, pipe.hostArrivalIntervals.medianMs,
+                  pipe.hostArrivalIntervals.p95Ms, pipe.hostArrivalIntervals.p99Ms, pipe.hostArrivalIntervals.maxMs,
+                  pipe.deviceTimestampIntervals.actualHz, pipe.deviceTimestampIntervals.medianMs
+                ),
+                style = MonoMetricStyle,
+                color = GlacierCyan
+              )
+              val ca = pipe.counterAnalysis
+              Text(
+                "Counter u16: nominalStep=${ca.nominalStepObserved ?: "--"} | missingEst=${ca.estimatedMissingCounterSamples} | " +
+                  "wraps=${ca.wrapCount} | dups=${ca.duplicateCounterCount} | hist=${ca.stepHistogram}",
+                style = MaterialTheme.typography.labelSmall,
+                color = if (ca.estimatedMissingCounterSamples > 0) SignalAmber else AlpineMint
+              )
+              Text(
+                "Reassembly: frames=${aapDiag.reassembledAacpFrames} (frag=${aapDiag.fragmentedAacpFrames}, coal=${aapDiag.coalescedAacpFrames}, resync=${aapDiag.reassemblyResyncEvents}) | Switches=${aapDiag.primarySwitchCount}",
                 style = MaterialTheme.typography.labelSmall,
                 color = MistGray
               )
-              Text(
-                "Socket: ${diag.socketTypeLabel} | PSM=0x${diag.psm.toString(16)} | RX=${diag.negotiatedRxMtu ?: "--"}B | TX=${diag.negotiatedTxMtu ?: "--"}B",
-                style = MonoMetricStyle
-              )
-              Text(
-                "Ctor: ${diag.selectedConstructorSignature}",
-                style = MaterialTheme.typography.labelSmall,
-                color = MistGray
-              )
-              Text(
-                "HandshakeACK=${aapDiag.handshakeAckReceived} | SetFeat=${if (aapDiag.setFeaturesSentHex != null) "14B TX" else "--"} | HostConnGen=${aapDiag.hostConnectGeneration ?: "--"}",
-                style = MaterialTheme.typography.labelSmall,
-                color = MistGray
-              )
-              Text(
-                "SetReport TX: ${aapDiag.lastSetReportTxHex ?: "--"}",
-                style = MaterialTheme.typography.labelSmall,
-                color = MistGray
-              )
-              Text(
-                "SetReport Resp (${aapDiag.setReportResponseCount}): ${aapDiag.lastSetReportResponseHex ?: "--"}",
-                style = MaterialTheme.typography.labelSmall,
-                color = if (aapDiag.setReportResponseCount > 0) AlpineMint else MistGray
-              )
-              Text(
-                "GetReport TX: ${aapDiag.lastGetReportTxHex ?: "--"} | Resp (${aapDiag.getReportResponseCount}): interval=${aapDiag.lastGetReportVerifiedIntervalUs ?: "--"}us",
-                style = MaterialTheme.typography.labelSmall,
-                color = if (aapDiag.lastGetReportVerifiedIntervalUs != null) AlpineMint else MistGray
-              )
+              if (pipe.overflowBySource.isNotEmpty()) {
+                pipe.overflowBySource.values.forEach { ov ->
+                  Text(
+                    "OVERFLOW ${ov.source}: count=${ov.overflowCount} pkt=[${ov.firstMissedRawPacketIndex}..${ov.lastMissedRawPacketIndex}] sample=[${ov.firstMissedSampleIndex}..${ov.lastMissedSampleIndex}]",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = BlockerCoral
+                  )
+                }
+              }
               Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(
                   onClick = { viewModel.runOfflineProtocolReplaySelfTest() },
                   modifier = Modifier.testTag("run_replay_selftest_button")
-                ) { Text("Run Replay Self-Test") }
+                ) { Text("Replay Self-Test") }
                 OutlinedButton(
                   onClick = { viewModel.exportDiagnosticBundle() },
                   modifier = Modifier.testTag("export_diagnostics_button")
-                ) { Text("Export Report") }
+                ) { Text("Export Bundle") }
               }
               if (replayResult.executed) {
                 Text(
@@ -328,6 +431,46 @@ fun DeviceAndDiagnosticsScreen(
           }
         }
 
+        // Active vs Historical Registry Separation
+        item {
+          Column(modifier = Modifier.widthIn(max = 680.dp)) {
+            InstrumentCard {
+              Text(
+                "Active RemoteHID Services (${activeDevices.size}) vs Historical (${historicalDevices.size})",
+                style = MaterialTheme.typography.titleMedium
+              )
+              if (activeDevices.isEmpty()) {
+                Text("No currently active RemoteHID services in segment ${aapDiag.sensorSegmentId}.", style = MaterialTheme.typography.bodyMedium, color = MistGray)
+              } else {
+                activeDevices.forEach { d ->
+                  val descMeta = d.parsedDescriptor?.let { p ->
+                    val l = p.defaultInputLayout
+                    val unitLbl = l?.fields?.firstOrNull { it.verifiedUnitLabel != null }?.verifiedUnitLabel ?: "RAW_INT"
+                    "hidFields=${l?.fields?.size ?: 0} verified=${l?.hasVerifiedUnits ?: false} $unitLbl"
+                  } ?: "no_hid"
+                  Text(
+                    "ACTIVE id=${d.deviceId}(bit6=${d.rawSideBit}) | ${d.accessoryService ?: d.serviceName} | " +
+                      "LocID=${d.locationId ?: "--"} -> ${d.side.label} | ${d.descriptorFormat} | $descMeta",
+                    style = MonoMetricStyle,
+                    color = AlpineMint
+                  )
+                }
+              }
+              if (historicalDevices.isNotEmpty()) {
+                Text("Historical Catalog (read-only audit, never used for active routing):", style = MaterialTheme.typography.labelSmall, color = MistGray)
+                historicalDevices.takeLast(6).forEach { h ->
+                  Text(
+                    "[conn=${h.connectionSegmentId} seg=${h.segmentId}] wire=${h.deviceId} ${h.accessoryService ?: h.serviceName} loc=${h.locationId} side=${h.side.label}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MistGray
+                  )
+                }
+              }
+            }
+          }
+        }
+
+        // InputReport Trace & Errors
         item {
           Column(modifier = Modifier.widthIn(max = 680.dp)) {
             InstrumentCard {
@@ -342,52 +485,29 @@ fun DeviceAndDiagnosticsScreen(
                 MetricCell("Rejected", "${aapDiag.rejectedInputReports}", Modifier.weight(1f), BlockerCoral)
               }
               Text(
-                "Actual Hz — L: ${"%.1f".format(leftStats.actualHz)} Hz | R: ${"%.1f".format(rightStats.actualHz)} Hz",
+                String.format(
+                  Locale.US,
+                  "Rates — L: %.1f Hz | R: %.1f Hz | Unk: %.1f Hz",
+                  leftStats.actualHz, rightStats.actualHz, unknownStats.actualHz
+                ),
                 style = MonoMetricStyle,
                 color = AlpineMint
               )
-              if (aapDiag.firstTenRawInputReports.isEmpty()) {
-                Text("0 RemoteHID InputReports received.", style = MaterialTheme.typography.bodyMedium, color = MistGray)
-              } else {
+              if (aapDiag.firstTenRawInputReports.isNotEmpty()) {
                 Text("First ${aapDiag.firstTenRawInputReports.size} Raw InputReports:", style = MaterialTheme.typography.labelSmall, color = GlacierCyan)
                 aapDiag.firstTenRawInputReports.forEach { r ->
                   Text(
-                    "#${r.sequenceIndex} dev=${r.deviceId}(${r.sideLabel}) rpt=${r.reportId} len=${r.payloadLength}B: ${r.payloadHex.take(48)}…",
+                    "#${r.sequenceIndex} pkt=${r.rawPacketIndex}.${r.subPacketIndex} dev=${r.deviceId}(bit6=${r.rawSideBit}) " +
+                      "side=${r.sideLabel}(${r.identitySource}) len=${r.payloadLength}B: ${r.payloadHex.take(40)}…",
                     style = MonoMetricStyle,
                     color = MistGray
                   )
                 }
               }
               if (aapDiag.recentDecoderErrors.isNotEmpty()) {
-                Text("Recent Rejected / Decoder Errors:", style = MaterialTheme.typography.labelSmall, color = BlockerCoral)
-                aapDiag.recentDecoderErrors.takeLast(4).forEach { err ->
+                Text("Recent Decoder / Reassembly Notes:", style = MaterialTheme.typography.labelSmall, color = BlockerCoral)
+                aapDiag.recentDecoderErrors.takeLast(5).forEach { err ->
                   Text(err, style = MaterialTheme.typography.labelSmall, color = BlockerCoral)
-                }
-              }
-            }
-          }
-        }
-
-        item {
-          Column(modifier = Modifier.widthIn(max = 680.dp)) {
-            InstrumentCard {
-              Text("RemoteHID DeviceConnect Catalog (${virtualDevices.size})", style = MaterialTheme.typography.titleMedium)
-              if (virtualDevices.isEmpty()) {
-                Text("No RemoteHID DeviceConnect announcements received yet.", style = MaterialTheme.typography.bodyMedium, color = MistGray)
-              } else {
-                virtualDevices.forEach { d ->
-                  Text(
-                    "id=${d.deviceId} (raw=${d.rawDeviceId}) | AccSvc=${d.accessoryService ?: d.serviceName} | " +
-                      "LocID=${d.locationId ?: "--"} (${d.side.label}) | SideFlag=0x${d.headerSideFlag.toString(16)} | " +
-                      "DescLen=${d.descriptorLength}B | MaxRpt=${d.maxReportSize ?: "--"} | ${d.descriptorFormat}",
-                    style = MonoMetricStyle
-                  )
-                }
-              }
-              if (aapDiag.unrecognizedDescriptors.isNotEmpty()) {
-                Text("Unrecognized Descriptors Preserved:", style = MaterialTheme.typography.labelSmall, color = SignalAmber)
-                aapDiag.unrecognizedDescriptors.forEach { u ->
-                  Text(u, style = MaterialTheme.typography.labelSmall, color = SignalAmber)
                 }
               }
             }

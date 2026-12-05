@@ -1,52 +1,136 @@
 package com.example.sensors
 
+import com.example.protocol.EarbudIdentitySource
 import com.example.protocol.EarbudSide
+import com.example.protocol.HidInputReportLayout
+import com.example.protocol.HidReportDescriptorParser
+import com.example.protocol.ParsedHidDescriptor
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 /**
- * Decoders for raw HID accelerometer (Device ID 4) and gyroscope (Device ID 5) streams
- * announced via RemoteHID DeviceConnect. Preserves raw integer values and original report bytes.
+ * Descriptor-driven decoders for raw HID accelerometer and gyroscope streams announced via
+ * RemoteHID DeviceConnect. Derives bit layout and units strictly from the parsed HID ReportDescriptor
+ * when present; otherwise preserves raw integers and full report bytes with units marked
+ * RAW_INT_UNVERIFIED (never substitutes unverified Q16/int16 fallback as physical units).
  */
-object AccelerometerDecoder {
-  // Standard Apple HID accelerometer 3D reports 3x int32 LE (Q16 or milli-g depending on descriptor)
-  // Using conservative 1/65536.0 g/LSB when 12+ bytes (int32), or 1/1000.0 g/LSB when 6 bytes (int16)
+object DescriptorDrivenRawDecoder {
+
   fun decode(
+    streamKind: String, // "accel" or "gyro"
     payload: ByteArray,
+    parsedDescriptor: ParsedHidDescriptor?,
+    reportIdHint: Int?,
     sessionId: String,
     sensorId: String,
     earbudSide: EarbudSide,
+    identitySource: EarbudIdentitySource,
+    connectionSegmentId: Int,
     segmentId: Int,
     sampleIndex: Long,
     sensorTimestampRaw: Long?,
     hostMonotonicNs: Long,
     hostUtcMs: Long,
     statusFlags: Int?,
-    rawPacketIndex: Long
+    rawPacketIndex: Long,
+    subPacketIndex: Int,
+    generationCounter: Int,
+    wireDeviceId: Int
   ): AirPodsRawSample? {
+    if (payload.size < 6) return null
+
+    val layout = resolveLayout(parsedDescriptor, reportIdHint, payload)
+    if (layout != null && layout.fields.size >= 3) {
+      val dataStart = if (layout.hasReportIdPrefix) 1 else 0
+      if (dataStart + layout.totalBytes <= payload.size) {
+        val dataSlice = if (dataStart == 0) payload else payload.copyOfRange(dataStart, payload.size)
+        val vals = layout.fields.mapNotNull { f ->
+          HidReportDescriptorParser.readSignedIntBits(dataSlice, f.bitOffset, f.bitSize, f.isSigned)?.toInt()
+        }
+        if (vals.size >= 3) {
+          // Pick the 3 primary axis fields (or first 3 fields) and preserve remaining integer fields
+          val axisIndices = findAxisIndices(layout)
+          val f0 = layout.fields[axisIndices[0]]
+          val f1 = layout.fields[axisIndices[1]]
+          val f2 = layout.fields[axisIndices[2]]
+          val rx = vals[axisIndices[0]]
+          val ry = vals[axisIndices[1]]
+          val rz = vals[axisIndices[2]]
+          val extras = vals.filterIndexed { idx, _ -> idx !in axisIndices }.toIntArray()
+
+          val s0 = f0.verifiedScale
+          val s1 = f1.verifiedScale
+          val s2 = f2.verifiedScale
+          val verified = s0 != null && s1 != null && s2 != null
+          val physX = if (s0 != null && s1 != null && s2 != null) (rx * s0).toFloat() else Float.NaN
+          val physY = if (s0 != null && s1 != null && s2 != null) (ry * s1).toFloat() else Float.NaN
+          val physZ = if (s0 != null && s1 != null && s2 != null) (rz * s2).toFloat() else Float.NaN
+          val unitStr = if (verified) (f0.verifiedUnitLabel ?: "RAW_INT_UNVERIFIED") else "RAW_INT_UNVERIFIED"
+          val layoutSrc = if (verified) "HID_DESCRIPTOR_VERIFIED" else "HID_DESCRIPTOR_RAW_NO_UNITS"
+
+          return AirPodsRawSample(
+            sessionId = sessionId,
+            sensorId = sensorId,
+            streamKind = streamKind,
+            earbudSide = earbudSide,
+            identitySource = identitySource,
+            connectionSegmentId = connectionSegmentId,
+            segmentId = segmentId,
+            sampleIndex = sampleIndex,
+            sensorTimestampRaw = sensorTimestampRaw,
+            hostMonotonicNs = hostMonotonicNs,
+            hostUtcMs = hostUtcMs,
+            rawX = rx,
+            rawY = ry,
+            rawZ = rz,
+            additionalRawInts = extras,
+            physicalX = physX,
+            physicalY = physY,
+            physicalZ = physZ,
+            units = unitStr,
+            unitsVerifiedFromDescriptor = verified,
+            layoutSource = layoutSrc,
+            statusFlags = statusFlags,
+            rawPacketIndex = rawPacketIndex,
+            subPacketIndex = subPacketIndex,
+            generationCounter = generationCounter,
+            wireDeviceId = wireDeviceId,
+            originalReport = payload.copyOf()
+          )
+        }
+      }
+    }
+
+    // Descriptor absent or vendor-opaque: extract raw integer words transparently WITHOUT fabricating physical units
     val buf = ByteBuffer.wrap(payload).order(ByteOrder.LITTLE_ENDIAN)
-    val (rx, ry, rz, scale) = when {
+    val firstByteId = payload[0].toInt() and 0xFF
+    val (rx, ry, rz, layoutLabel) = when {
       payload.size >= 12 -> {
-        val offset = if (payload.size == 13) 1 else 0
+        val hasHintPrefix = payload.size >= 13 && reportIdHint != null && firstByteId == reportIdHint
+        val offset = if (hasHintPrefix || payload.size == 13) 1 else 0
         val x = buf.getInt(offset)
         val y = buf.getInt(offset + 4)
         val z = buf.getInt(offset + 8)
-        Quad(x, y, z, 1.0f / 65536.0f)
+        QuadStr(x, y, z, "UNVERIFIED_INT32_WORDS")
       }
       payload.size >= 6 -> {
-        val offset = if (payload.size == 7) 1 else 0
+        val hasHintPrefix = payload.size >= 7 && reportIdHint != null && firstByteId == reportIdHint
+        val offset = if (hasHintPrefix || payload.size == 7) 1 else 0
         val x = buf.getShort(offset).toInt()
         val y = buf.getShort(offset + 2).toInt()
         val z = buf.getShort(offset + 4).toInt()
-        Quad(x, y, z, 1.0f / 1000.0f)
+        QuadStr(x, y, z, "UNVERIFIED_INT16_WORDS")
       }
       else -> return null
     }
+
     return AirPodsRawSample(
       sessionId = sessionId,
       sensorId = sensorId,
-      streamKind = "accel",
+      streamKind = streamKind,
       earbudSide = earbudSide,
+      identitySource = identitySource,
+      connectionSegmentId = connectionSegmentId,
       segmentId = segmentId,
       sampleIndex = sampleIndex,
       sensorTimestampRaw = sensorTimestampRaw,
@@ -55,73 +139,138 @@ object AccelerometerDecoder {
       rawX = rx,
       rawY = ry,
       rawZ = rz,
-      physicalX = rx * scale,
-      physicalY = ry * scale,
-      physicalZ = rz * scale,
-      units = "g",
+      additionalRawInts = IntArray(0),
+      physicalX = Float.NaN,
+      physicalY = Float.NaN,
+      physicalZ = Float.NaN,
+      units = "RAW_INT_UNVERIFIED",
+      unitsVerifiedFromDescriptor = false,
+      layoutSource = layoutLabel,
       statusFlags = statusFlags,
       rawPacketIndex = rawPacketIndex,
+      subPacketIndex = subPacketIndex,
+      generationCounter = generationCounter,
+      wireDeviceId = wireDeviceId,
       originalReport = payload.copyOf()
     )
   }
 
-  private data class Quad(val x: Int, val y: Int, val z: Int, val scale: Float)
+  private fun resolveLayout(
+    parsed: ParsedHidDescriptor?,
+    reportIdHint: Int?,
+    payload: ByteArray
+  ): HidInputReportLayout? {
+    if (parsed == null) return null
+    if (reportIdHint != null) {
+      parsed.reportsById[reportIdHint]?.let { return it }
+    }
+    if (payload.isNotEmpty()) {
+      val firstByteId = payload[0].toInt() and 0xFF
+      parsed.reportsById[firstByteId]?.let { candidate ->
+        if (candidate.hasReportIdPrefix) return candidate
+      }
+    }
+    return parsed.defaultInputLayout
+  }
+
+  private fun findAxisIndices(layout: HidInputReportLayout): IntArray {
+    val fields = layout.fields
+    // Standard Generic Desktop X/Y/Z usages (0x30, 0x31, 0x32) or Sensor 3D X/Y/Z usages
+    val xIdx = fields.indexOfFirst { it.usage == 0x30 || (it.usage and 0xFF) == 0x30 || (it.usage and 0xFF) == 0x53 }
+    val yIdx = fields.indexOfFirst { it.usage == 0x31 || (it.usage and 0xFF) == 0x31 || (it.usage and 0xFF) == 0x54 }
+    val zIdx = fields.indexOfFirst { it.usage == 0x32 || (it.usage and 0xFF) == 0x32 || (it.usage and 0xFF) == 0x55 }
+    if (xIdx >= 0 && yIdx >= 0 && zIdx >= 0) {
+      return intArrayOf(xIdx, yIdx, zIdx)
+    }
+    val n = fields.size
+    return if (n >= 3) intArrayOf(0, 1, 2) else intArrayOf(0, 0, 0)
+  }
+
+  private data class QuadStr(val x: Int, val y: Int, val z: Int, val label: String)
+}
+
+object AccelerometerDecoder {
+  fun decode(
+    payload: ByteArray,
+    parsedDescriptor: ParsedHidDescriptor? = null,
+    reportIdHint: Int? = null,
+    sessionId: String,
+    sensorId: String,
+    earbudSide: EarbudSide,
+    identitySource: EarbudIdentitySource = EarbudIdentitySource.UNRESOLVED,
+    connectionSegmentId: Int = 1,
+    segmentId: Int,
+    sampleIndex: Long,
+    sensorTimestampRaw: Long?,
+    hostMonotonicNs: Long,
+    hostUtcMs: Long,
+    statusFlags: Int?,
+    rawPacketIndex: Long,
+    subPacketIndex: Int = 0,
+    generationCounter: Int = 0,
+    wireDeviceId: Int = 4
+  ): AirPodsRawSample? = DescriptorDrivenRawDecoder.decode(
+    streamKind = "accel",
+    payload = payload,
+    parsedDescriptor = parsedDescriptor,
+    reportIdHint = reportIdHint,
+    sessionId = sessionId,
+    sensorId = sensorId,
+    earbudSide = earbudSide,
+    identitySource = identitySource,
+    connectionSegmentId = connectionSegmentId,
+    segmentId = segmentId,
+    sampleIndex = sampleIndex,
+    sensorTimestampRaw = sensorTimestampRaw,
+    hostMonotonicNs = hostMonotonicNs,
+    hostUtcMs = hostUtcMs,
+    statusFlags = statusFlags,
+    rawPacketIndex = rawPacketIndex,
+    subPacketIndex = subPacketIndex,
+    generationCounter = generationCounter,
+    wireDeviceId = wireDeviceId
+  )
 }
 
 object GyroscopeDecoder {
   fun decode(
     payload: ByteArray,
+    parsedDescriptor: ParsedHidDescriptor? = null,
+    reportIdHint: Int? = null,
     sessionId: String,
     sensorId: String,
     earbudSide: EarbudSide,
+    identitySource: EarbudIdentitySource = EarbudIdentitySource.UNRESOLVED,
+    connectionSegmentId: Int = 1,
     segmentId: Int,
     sampleIndex: Long,
     sensorTimestampRaw: Long?,
     hostMonotonicNs: Long,
     hostUtcMs: Long,
     statusFlags: Int?,
-    rawPacketIndex: Long
-  ): AirPodsRawSample? {
-    val buf = ByteBuffer.wrap(payload).order(ByteOrder.LITTLE_ENDIAN)
-    val (rx, ry, rz, scale) = when {
-      payload.size >= 12 -> {
-        val offset = if (payload.size == 13) 1 else 0
-        val x = buf.getInt(offset)
-        val y = buf.getInt(offset + 4)
-        val z = buf.getInt(offset + 8)
-        Quad(x, y, z, 1.0f / 65536.0f)
-      }
-      payload.size >= 6 -> {
-        val offset = if (payload.size == 7) 1 else 0
-        val x = buf.getShort(offset).toInt()
-        val y = buf.getShort(offset + 2).toInt()
-        val z = buf.getShort(offset + 4).toInt()
-        Quad(x, y, z, FusedMotionDecoder.GYRO_SCALE_DPS_PER_LSB)
-      }
-      else -> return null
-    }
-    return AirPodsRawSample(
-      sessionId = sessionId,
-      sensorId = sensorId,
-      streamKind = "gyro",
-      earbudSide = earbudSide,
-      segmentId = segmentId,
-      sampleIndex = sampleIndex,
-      sensorTimestampRaw = sensorTimestampRaw,
-      hostMonotonicNs = hostMonotonicNs,
-      hostUtcMs = hostUtcMs,
-      rawX = rx,
-      rawY = ry,
-      rawZ = rz,
-      physicalX = rx * scale,
-      physicalY = ry * scale,
-      physicalZ = rz * scale,
-      units = "deg/s",
-      statusFlags = statusFlags,
-      rawPacketIndex = rawPacketIndex,
-      originalReport = payload.copyOf()
-    )
-  }
-
-  private data class Quad(val x: Int, val y: Int, val z: Int, val scale: Float)
+    rawPacketIndex: Long,
+    subPacketIndex: Int = 0,
+    generationCounter: Int = 0,
+    wireDeviceId: Int = 5
+  ): AirPodsRawSample? = DescriptorDrivenRawDecoder.decode(
+    streamKind = "gyro",
+    payload = payload,
+    parsedDescriptor = parsedDescriptor,
+    reportIdHint = reportIdHint,
+    sessionId = sessionId,
+    sensorId = sensorId,
+    earbudSide = earbudSide,
+    identitySource = identitySource,
+    connectionSegmentId = connectionSegmentId,
+    segmentId = segmentId,
+    sampleIndex = sampleIndex,
+    sensorTimestampRaw = sensorTimestampRaw,
+    hostMonotonicNs = hostMonotonicNs,
+    hostUtcMs = hostUtcMs,
+    statusFlags = statusFlags,
+    rawPacketIndex = rawPacketIndex,
+    subPacketIndex = subPacketIndex,
+    generationCounter = generationCounter,
+    wireDeviceId = wireDeviceId
+  )
 }

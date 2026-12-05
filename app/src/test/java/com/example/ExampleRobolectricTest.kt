@@ -83,9 +83,29 @@ class ExampleRobolectricTest {
             gyroXDps = 12.2f, gyroYDps = 0f, gyroZDps = 0f,
             userAccelXG = 0.1f, userAccelYG = 0f, userAccelZG = 0f,
             gravityXG = 0f, gravityYG = 0f, gravityZG = -1.0f,
-            sampleCounter = 4L, motionState = null, motionEnergy = 0.75f,
+            sampleCounter = 4L, motionState = null, experimentalMotionEnergy = 0.75f,
             qualityFlags = 1, rawPacketIndex = 1L,
-            decoderVersion = "v1", isValid = true, originalReport = ByteArray(0)
+            decoderVersion = "v2.3", isValid = true, originalReport = ByteArray(0)
+          )
+        )
+        aw.writeFused(
+          AirPodsFusedSample(
+            sessionId = "test_session_export",
+            sensorId = "ap3_unknown_seg2",
+            earbudSide = EarbudSide.UNKNOWN,
+            segmentId = 2,
+            sampleIndex = 1L,
+            sensorTimestampRaw = 0L,
+            sensorTimestampNs = 0L,
+            hostMonotonicNs = 110_000_000L,
+            hostUtcMs = 1_700_000_000_010L,
+            qw = 1f, qx = 0f, qy = 0f, qz = 0f,
+            gyroXDps = 5.0f, gyroYDps = 0f, gyroZDps = 0f,
+            userAccelXG = 0f, userAccelYG = 0f, userAccelZG = 0f,
+            gravityXG = 0f, gravityYG = 0f, gravityZG = -1.0f,
+            sampleCounter = 6L, motionState = null, experimentalMotionEnergy = null,
+            qualityFlags = 1, rawPacketIndex = 2L,
+            decoderVersion = "v2.3", isValid = true, originalReport = ByteArray(0)
           )
         )
       }
@@ -118,8 +138,9 @@ class ExampleRobolectricTest {
       assertEquals(2, baroCsv.size)
       assertTrue(baroCsv[1].contains("892.34"))
 
-      // Left AirPod fused CSV should exist; Right should not (no fabricated data)
+      // Left and Unknown CSVs should exist; Right must NOT exist (never route UNKNOWN to RIGHT)
       assertTrue(File(sessionDir, "imu_left_fused.csv").exists())
+      assertTrue(File(sessionDir, "imu_unknown_fused.csv").exists())
       assertFalse(File(sessionDir, "imu_right_fused.csv").exists())
 
       // Verify manifest.json and ZIP entries

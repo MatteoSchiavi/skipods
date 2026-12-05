@@ -62,9 +62,13 @@ class ClassicL2capTransport(
   override val outgoingPackets: Flow<TimestampedPacket> = _outgoingPackets.asSharedFlow()
 
   private val packetIndexCounter = AtomicLong(0)
+  private val rxPacketCounter = AtomicLong(0)
+  private val txPacketCounter = AtomicLong(0)
+  override var onPacketCallback: ((TimestampedPacket) -> Unit)? = null
   private var activeSocket: BluetoothSocket? = null
   private var outputStream: OutputStream? = null
   private var readJob: Job? = null
+  @Volatile
   private var currentSegmentId: Int = 1
 
   private val bluetoothAdapter: BluetoothAdapter?
@@ -322,6 +326,48 @@ class ClassicL2capTransport(
     val appleAapUuid = ParcelUuid.fromString(AapProtocolConstants.APPLE_AAP_SERVICE_UUID)
     val list = mutableListOf<ClassicSocketCandidate>()
 
+    // 1. Proven Pixel 8 / Android 17 API 37 hardware-working route FIRST (RX MTU 8087B, TX MTU 1017B)
+    val hiddenMethods = runCatching {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        HiddenApiBypass.getDeclaredMethods(BluetoothDevice::class.java).filterIsInstance<java.lang.reflect.Method>()
+      } else {
+        BluetoothDevice::class.java.declaredMethods.toList()
+      }
+    }.getOrDefault(emptyList())
+
+    hiddenMethods.firstOrNull {
+      it.name == "createL2capSocket" && it.parameterTypes.contentEquals(arrayOf(Int::class.javaPrimitiveType))
+    }?.let { method ->
+      method.isAccessible = true
+      list += ClassicSocketCandidate(
+        description = "BluetoothDevice.createL2capSocket(0x1001) [Verified Primary]",
+        constructorSignature = "BluetoothDevice.createL2capSocket(int)"
+      ) {
+        runCatching { method.invoke(device, psm) as? BluetoothSocket }.getOrElse {
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            HiddenApiBypass.invoke(BluetoothDevice::class.java, device, "createL2capSocket", psm) as? BluetoothSocket
+          } else null
+        }
+      }
+    }
+
+    hiddenMethods.firstOrNull {
+      it.name == "createInsecureL2capSocket" && it.parameterTypes.contentEquals(arrayOf(Int::class.javaPrimitiveType))
+    }?.let { method ->
+      method.isAccessible = true
+      list += ClassicSocketCandidate(
+        description = "BluetoothDevice.createInsecureL2capSocket(0x1001)",
+        constructorSignature = "BluetoothDevice.createInsecureL2capSocket(int)"
+      ) {
+        runCatching { method.invoke(device, psm) as? BluetoothSocket }.getOrElse {
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            HiddenApiBypass.invoke(BluetoothDevice::class.java, device, "createInsecureL2capSocket", psm) as? BluetoothSocket
+          } else null
+        }
+      }
+    }
+
+    // 2. Diagnostic fallbacks: private BluetoothSocket constructors (Androidpods / GreenPods / LibrePods)
     val declaredCtors: List<Constructor<*>> = runCatching {
       val fromBypass = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
         HiddenApiBypass.getDeclaredMethods(BluetoothSocket::class.java)
@@ -354,13 +400,11 @@ class ClassicL2capTransport(
       }
     }
 
-    // Build candidates from inspected private BluetoothSocket constructors (Androidpods / GreenPods / LibrePods pattern)
     for (ctor in declaredCtors) {
       val params = ctor.parameterTypes
       val sig = formatConstructorSignature(ctor)
       ctor.isAccessible = true
 
-      // Match (int type, [optional int fd], boolean auth, boolean encrypt, BluetoothDevice device, int port, ParcelUuid uuid, [trailing booleans / AttributionSource])
       val hasFd = params.size >= 7 &&
         params[0] == Int::class.javaPrimitiveType &&
         params[1] == Int::class.javaPrimitiveType &&
@@ -435,47 +479,6 @@ class ClassicL2capTransport(
       }
     }
 
-    // Hidden Classic BR/EDR factory methods on BluetoothDevice (unlocked via HiddenApiBypass)
-    val hiddenMethods = runCatching {
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-        HiddenApiBypass.getDeclaredMethods(BluetoothDevice::class.java).filterIsInstance<java.lang.reflect.Method>()
-      } else {
-        BluetoothDevice::class.java.declaredMethods.toList()
-      }
-    }.getOrDefault(emptyList())
-
-    hiddenMethods.firstOrNull {
-      it.name == "createL2capSocket" && it.parameterTypes.contentEquals(arrayOf(Int::class.javaPrimitiveType))
-    }?.let { method ->
-      method.isAccessible = true
-      list += ClassicSocketCandidate(
-        description = "BluetoothDevice.createL2capSocket(0x1001)",
-        constructorSignature = "BluetoothDevice.createL2capSocket(int)"
-      ) {
-        runCatching { method.invoke(device, psm) as? BluetoothSocket }.getOrElse {
-          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            HiddenApiBypass.invoke(BluetoothDevice::class.java, device, "createL2capSocket", psm) as? BluetoothSocket
-          } else null
-        }
-      }
-    }
-
-    hiddenMethods.firstOrNull {
-      it.name == "createInsecureL2capSocket" && it.parameterTypes.contentEquals(arrayOf(Int::class.javaPrimitiveType))
-    }?.let { method ->
-      method.isAccessible = true
-      list += ClassicSocketCandidate(
-        description = "BluetoothDevice.createInsecureL2capSocket(0x1001)",
-        constructorSignature = "BluetoothDevice.createInsecureL2capSocket(int)"
-      ) {
-        runCatching { method.invoke(device, psm) as? BluetoothSocket }.getOrElse {
-          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            HiddenApiBypass.invoke(BluetoothDevice::class.java, device, "createInsecureL2capSocket", psm) as? BluetoothSocket
-          } else null
-        }
-      }
-    }
-
     return list
   }
 
@@ -518,17 +521,17 @@ class ClassicL2capTransport(
           val ts = SystemClock.elapsedRealtimeNanos()
           val payload = buffer.copyOfRange(0, bytesRead)
           val idx = packetIndexCounter.incrementAndGet()
-          _diagnostics.value = _diagnostics.value.copy(rxPacketCount = _diagnostics.value.rxPacketCount + 1)
-          _incomingPackets.emit(
-            TimestampedPacket(
-              packetIndex = idx,
-              monotonicNs = ts,
-              direction = PacketDirection.RX,
-              segmentId = currentSegmentId,
-              transportId = transportId,
-              payload = payload
-            )
+          rxPacketCounter.incrementAndGet()
+          val packet = TimestampedPacket(
+            packetIndex = idx,
+            monotonicNs = ts,
+            direction = PacketDirection.RX,
+            segmentId = currentSegmentId,
+            transportId = transportId,
+            payload = payload
           )
+          onPacketCallback?.invoke(packet)
+          _incomingPackets.tryEmit(packet)
         }
       } catch (ce: CancellationException) {
         throw ce
@@ -537,9 +540,20 @@ class ClassicL2capTransport(
         _diagnostics.value = _diagnostics.value.copy(
           state = TransportConnectionState.DISCONNECTED,
           socketConnected = false,
+          rxPacketCount = rxPacketCounter.get(),
+          txPacketCount = txPacketCounter.get(),
           lastErrorMessage = e.message
         )
       }
+    }
+  }
+
+  override fun syncPacketCounts() {
+    val rx = rxPacketCounter.get()
+    val tx = txPacketCounter.get()
+    val cur = _diagnostics.value
+    if (cur.rxPacketCount != rx || cur.txPacketCount != tx) {
+      _diagnostics.value = cur.copy(rxPacketCount = rx, txPacketCount = tx)
     }
   }
 
@@ -552,17 +566,19 @@ class ClassicL2capTransport(
         out.flush()
         val ts = SystemClock.elapsedRealtimeNanos()
         val idx = packetIndexCounter.incrementAndGet()
-        _diagnostics.value = _diagnostics.value.copy(txPacketCount = _diagnostics.value.txPacketCount + 1)
-        _outgoingPackets.emit(
-          TimestampedPacket(
-            packetIndex = idx,
-            monotonicNs = ts,
-            direction = PacketDirection.TX,
-            segmentId = segmentId,
-            transportId = transportId,
-            payload = payload.copyOf()
-          )
+        val tx = txPacketCounter.incrementAndGet()
+        val packet = TimestampedPacket(
+          packetIndex = idx,
+          monotonicNs = ts,
+          direction = PacketDirection.TX,
+          segmentId = segmentId,
+          transportId = transportId,
+          payload = payload.copyOf()
         )
+        onPacketCallback?.invoke(packet)
+        _outgoingPackets.tryEmit(packet)
+        val cur = _diagnostics.value
+        _diagnostics.value = cur.copy(txPacketCount = tx)
         Result.success(Unit)
       } catch (e: Throwable) {
         onProtocolLog("L2CAP write failed: ${e.message}")

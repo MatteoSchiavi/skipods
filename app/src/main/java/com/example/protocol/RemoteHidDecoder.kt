@@ -19,6 +19,7 @@ sealed class RemoteHidDecodeResult {
 data class DeviceConnectInfo(
   val deviceId: Int,
   val rawDeviceId: Int,
+  val rawSideBit: Int,
   val side: EarbudSide,
   val locationId: Int?,
   val serviceName: String,
@@ -30,13 +31,15 @@ data class DeviceConnectInfo(
   val serialHash: String?,
   val headerSideFlag: Int,
   val reportDescriptorBytes: ByteArray,
+  val parsedDescriptor: ParsedHidDescriptor?,
   val descriptorFormat: String,
   val rawPayloadPreview: String
 )
 
 /**
  * Stateless, offline-testable decoder for Apple RemoteHID over AACP packets.
- * Validates all lengths and handles multi-subpacket payloads safely.
+ * Preserves wire deviceId, raw bit 6 side flag, complete header side flags,
+ * sub-packet indices, and original TimestampedPacket.packetIndex references.
  */
 object RemoteHidDecoder {
 
@@ -50,7 +53,10 @@ object RemoteHidDecoder {
       packet[5] == 0x00.toByte()
   }
 
-  fun decodeAacpFrame(packet: ByteArray): RemoteHidDecodeResult {
+  fun decodeAacpFrame(
+    packet: ByteArray,
+    rawPacketIndex: Long = 0L
+  ): RemoteHidDecodeResult {
     if (packet.size < 12) {
       return RemoteHidDecodeResult.Malformed("Packet shorter than 12-byte AACP header", packet.size)
     }
@@ -81,6 +87,7 @@ object RemoteHidDecoder {
     val subPackets = mutableListOf<RemoteHidSubPacket>()
     var cursor = bodyOffset + 4
     val bodyEnd = bodyOffset + bodyLength
+    var subPacketIndex = 0
 
     while (cursor < bodyEnd) {
       if (cursor + 4 > bodyEnd) {
@@ -91,7 +98,7 @@ object RemoteHidDecoder {
       }
       val subHeader = ByteBuffer.wrap(packet, cursor, 4).order(ByteOrder.LITTLE_ENDIAN).int
       val deviceId = subHeader and 0x7F
-      val sideBit = (deviceId ushr 6) and 0x01
+      val rawSideBit = (deviceId ushr 6) and 0x01
       val rawDeviceId = deviceId and 0x3F
       val subLen = (subHeader ushr 7) and 0x3FF
       val kindCode = (subHeader ushr 17) and 0x07
@@ -150,11 +157,15 @@ object RemoteHidDecoder {
         reportId = payload[1].toInt() and 0xFF
       }
 
-      val sideFromDeviceId = if (sideBit == 1) EarbudSide.LEFT else EarbudSide.RIGHT
+      // IMPORTANT: Hardware captures prove bit 6 = 0 is used by BOTH LEFT and RIGHT AirPods 3 earbuds.
+      // Never interpret bit 6 clear as physical RIGHT identity.
+      val sideFromBit = EarbudSide.UNKNOWN
+
       subPackets += RemoteHidSubPacket(
         deviceId = deviceId,
         rawDeviceId = rawDeviceId,
-        sideFromDeviceIdBit = sideFromDeviceId,
+        rawSideBit = rawSideBit,
+        sideFromDeviceIdBit = sideFromBit,
         sideFromHeaderFlag = sideFromHeader,
         headerSideFlag = headerSideFlag,
         totalLength = subLen,
@@ -167,8 +178,11 @@ object RemoteHidDecoder {
         deviceTimestampRaw = timestampRaw,
         payload = payload,
         generationCounter = generationCounter,
-        transportVersion = transportVersion
+        transportVersion = transportVersion,
+        rawPacketIndex = rawPacketIndex,
+        subPacketIndex = subPacketIndex
       )
+      subPacketIndex++
       cursor += subLen
     }
 
@@ -183,8 +197,8 @@ object RemoteHidDecoder {
 
   /**
    * Parses a DeviceConnect XML plist or binary bplist00 blob to extract AccessoryService,
-   * Product, LocationID, VendorID, ProductID, MaxReportSize, and HID ReportDescriptor.
-   * Unrecognized formats are still preserved with raw hex/text previews rather than discarded.
+   * Product, LocationID, VendorID, ProductID, MaxReportSize, SerialNumber, and HID ReportDescriptor.
+   * Side identity comes strictly from verified LocationID (1=RIGHT, 2=LEFT); otherwise UNKNOWN.
    */
   fun parseDeviceConnect(subPacket: RemoteHidSubPacket): DeviceConnectInfo? {
     if (subPacket.kind != RemoteHidKind.HOST_OR_DEVICE_CONNECT || subPacket.payload.isEmpty()) return null
@@ -201,12 +215,12 @@ object RemoteHidDecoder {
         val transport = dict["Transport"]?.toString()?.takeIf { it.isNotBlank() }
         val serial = dict["SerialNumber"]?.toString()?.takeIf { it.isNotBlank() }
         val descriptorBytes = (dict["ReportDescriptor"] as? ByteArray) ?: ByteArray(0)
+        val parsedHid = if (descriptorBytes.isNotEmpty()) {
+          HidReportDescriptorParser.parse(descriptorBytes)
+        } else null
 
         val serviceName = accessoryService ?: product ?: transport ?: "remote_hid_${subPacket.rawDeviceId}"
-        val resolvedSide = when {
-          locationId != null -> EarbudSide.fromLocationId(locationId)
-          else -> subPacket.sideFromDeviceIdBit
-        }
+        val resolvedSide = EarbudSide.fromLocationId(locationId)
         val preview = if (parsed.format == "XML_PLIST") {
           subPacket.payload.toString(Charsets.UTF_8).replace(Regex("\\s+"), " ").take(240)
         } else {
@@ -216,6 +230,7 @@ object RemoteHidDecoder {
         DeviceConnectInfo(
           deviceId = subPacket.deviceId,
           rawDeviceId = subPacket.rawDeviceId,
+          rawSideBit = subPacket.rawSideBit,
           side = resolvedSide,
           locationId = locationId,
           serviceName = serviceName,
@@ -227,6 +242,7 @@ object RemoteHidDecoder {
           serialHash = serial?.let { sha256Short(it) },
           headerSideFlag = subPacket.headerSideFlag,
           reportDescriptorBytes = descriptorBytes,
+          parsedDescriptor = parsedHid,
           descriptorFormat = parsed.format,
           rawPayloadPreview = preview
         )
@@ -237,7 +253,8 @@ object RemoteHidDecoder {
         DeviceConnectInfo(
           deviceId = subPacket.deviceId,
           rawDeviceId = subPacket.rawDeviceId,
-          side = subPacket.sideFromDeviceIdBit,
+          rawSideBit = subPacket.rawSideBit,
+          side = EarbudSide.UNKNOWN,
           locationId = null,
           serviceName = "unrecognized_${subPacket.rawDeviceId}",
           accessoryService = null,
@@ -248,6 +265,7 @@ object RemoteHidDecoder {
           serialHash = null,
           headerSideFlag = subPacket.headerSideFlag,
           reportDescriptorBytes = subPacket.payload.copyOf(),
+          parsedDescriptor = null,
           descriptorFormat = "${parsed.format}: ${parsed.reason}",
           rawPayloadPreview = rawHex
         )

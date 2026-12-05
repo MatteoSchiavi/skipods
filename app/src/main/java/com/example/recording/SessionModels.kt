@@ -2,6 +2,7 @@ package com.example.recording
 
 import com.example.sensors.AcquisitionProfile
 import com.example.sensors.DualAcquisitionMode
+import com.example.sensors.OperatingMode
 import com.example.sensors.SamplingConfig
 
 enum class SessionMarkerType(val isManual: Boolean, val label: String) {
@@ -46,8 +47,9 @@ data class SessionMetadata(
   val androidRelease: String,
   val androidBuild: String,
   val appVersion: String,
-  val schemaVersion: String = "apex_ski_v2.1",
+  val schemaVersion: String = "apex_ski_v2.3",
   val acquisitionProfile: AcquisitionProfile = AcquisitionProfile.SCIENTIFIC_FULL,
+  val operatingMode: OperatingMode = OperatingMode.DEEP_DIAGNOSTICS,
   val samplingConfig: SamplingConfig = SamplingConfig(),
   val dualMode: DualAcquisitionMode = DualAcquisitionMode.PHONE_ONLY,
   // Optional equipment / condition metadata (never required to start)

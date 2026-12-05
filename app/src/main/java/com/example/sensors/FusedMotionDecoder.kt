@@ -1,5 +1,6 @@
 package com.example.sensors
 
+import com.example.protocol.EarbudIdentitySource
 import com.example.protocol.EarbudSide
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -8,19 +9,21 @@ import kotlin.math.sqrt
 /**
  * Pure Kotlin, UI-independent decoder for MousePods 58-byte devmotion6 fused motion block.
  *
- * Verified layout (MousePods docs/DISCOVERIES.md & REMOTEHID-PROTOCOL.md):
- *  [0]     = 0x01 report/block prefix
- *  [1:9]   = u64 LE nanosecond sensor timestamp (when embedded in 58-byte block)
+ * Verified layout from exported 79-byte AACP / 59-byte RemoteHID captures:
+ *  Optional 1-byte report-type prefix before the 58-byte block (offset=1)
+ *  [0]     = 0x01 block marker (strictly required)
+ *  [1:9]   = u64 LE nanosecond embedded sensor timestamp
  *  [20:26] = 3 x int16 LE attitude quaternion vector (qx, qy, qz) in Q15 (/ 32768.0)
  *            w = sqrt(max(0, 1 - (qx^2 + qy^2 + qz^2)))
- *  [26:32] = 3 x int16 LE rotation rate (gyroscope), ~0.122 deg/s per LSB
- *  [38:44] = 3 x int16 LE user acceleration (gravity removed), ~1000 LSB per g
- *  [44:50] = 3 x int16 LE gravity vector, ~1000 LSB per g
- *  [50:54] = float32 LE motion energy
- *  [54:58] = u32 LE sample counter (increments by 4 per block, wraps at 65536)
+ *  [26:32] = 3 x int16 LE gyroscope (deg/s via ~0.122 deg/s per LSB)
+ *  [38:44] = 3 x int16 LE user acceleration (g via ~1000 LSB per g)
+ *  [44:50] = 3 x int16 LE gravity vector (g via ~1000 LSB per g)
+ *  [50:54] = float32 LE motion energy (explicitly experimental)
+ *  [54:58] = raw counter bytes (offset 54..55 u16 LE shows predominant +2 increments in captures;
+ *            all 4 bytes 54..57 are retained unmutated for offline verification)
  */
 object FusedMotionDecoder {
-  const val DECODER_VERSION = "mousepods-devmotion6-v2.0"
+  const val DECODER_VERSION = "mousepods-devmotion6-v2.3"
   const val EXPECTED_BLOCK_SIZE = 58
   const val GYRO_SCALE_DPS_PER_LSB = 0.122f
   const val ACCEL_SCALE_LSB_PER_G = 1000.0f
@@ -29,46 +32,51 @@ object FusedMotionDecoder {
   const val FLAG_VALID = 0x01
   const val FLAG_NON_STANDARD_LENGTH = 0x02
   const val FLAG_QUAT_CLAMPED = 0x04
-  const val FLAG_NON_STANDARD_PREFIX = 0x08
+  const val FLAG_ZERO_SENSOR_TIMESTAMP = 0x08
+  const val FLAG_EXPERIMENTAL_ENERGY_NAN = 0x10
 
   fun decode(
     payload: ByteArray,
     sessionId: String,
     sensorId: String,
     earbudSide: EarbudSide,
+    identitySource: EarbudIdentitySource = EarbudIdentitySource.UNRESOLVED,
+    connectionSegmentId: Int = 1,
     segmentId: Int,
     sampleIndex: Long,
     subPacketTimestampRaw: Long?,
     hostMonotonicNs: Long,
     hostUtcMs: Long,
-    rawPacketIndex: Long
+    rawPacketIndex: Long,
+    subPacketIndex: Int = 0,
+    generationCounter: Int = 0,
+    wireDeviceId: Int = 7,
+    rawSideBit: Int = 0,
+    headerSideFlag: Int = 0
   ): AirPodsFusedSample? {
-    // Some frames include a 1-byte HID report ID prefix (59 bytes = reportId + 58-byte block)
+    // Strict format check: must have at least a complete 58-byte block starting with 0x01
+    // (or 59 bytes with 1-byte report-type prefix and 0x01 at index 1).
     val offset = when {
-      payload.size == EXPECTED_BLOCK_SIZE -> 0
-      payload.size == EXPECTED_BLOCK_SIZE + 1 -> {
-        if (payload[0] == 0x01.toByte() && payload[1] != 0x01.toByte()) 0 else 1
-      }
-      payload.size > EXPECTED_BLOCK_SIZE + 1 -> {
-        if (payload[1] == 0x01.toByte() && payload[0] != 0x01.toByte()) 1 else 0
-      }
-      payload.size >= 50 -> 0
+      payload.size == EXPECTED_BLOCK_SIZE && payload[0] == 0x01.toByte() -> 0
+      payload.size == EXPECTED_BLOCK_SIZE + 1 && payload[1] == 0x01.toByte() -> 1
+      payload.size == EXPECTED_BLOCK_SIZE + 1 && payload[0] == 0x01.toByte() -> 0
+      payload.size > EXPECTED_BLOCK_SIZE + 1 && payload[1] == 0x01.toByte() && payload[0] != 0x01.toByte() -> 1
+      payload.size > EXPECTED_BLOCK_SIZE && payload[0] == 0x01.toByte() -> 0
       else -> return null
     }
+    if (offset + EXPECTED_BLOCK_SIZE > payload.size) return null
+    if (payload[offset] != 0x01.toByte()) return null
 
     val buf = ByteBuffer.wrap(payload).order(ByteOrder.LITTLE_ENDIAN)
     var qualityFlags = FLAG_VALID
     if (payload.size - offset != EXPECTED_BLOCK_SIZE) {
       qualityFlags = qualityFlags or FLAG_NON_STANDARD_LENGTH
     }
-    if (payload[offset] != 0x01.toByte()) {
-      qualityFlags = qualityFlags or FLAG_NON_STANDARD_PREFIX
+
+    val embeddedTimestampNs = buf.getLong(offset + 1)
+    if (embeddedTimestampNs <= 0L) {
+      qualityFlags = qualityFlags or FLAG_ZERO_SENSOR_TIMESTAMP
     }
-
-    val embeddedTimestampNs = if (offset + 9 <= payload.size) {
-      buf.getLong(offset + 1)
-    } else null
-
     val sensorTsRaw = subPacketTimestampRaw ?: embeddedTimestampNs
 
     // Bytes [20:26]: Q15 quaternion vector part (qx, qy, qz)
@@ -79,7 +87,6 @@ object FusedMotionDecoder {
     val qw = if (vecNormSq <= 1.0f) {
       sqrt(1.0f - vecNormSq)
     } else {
-      // Renormalize only if raw Q15 integer rounding slightly exceeded 1.0
       val inv = 1.0f / sqrt(vecNormSq)
       qx *= inv
       qy *= inv
@@ -103,20 +110,24 @@ object FusedMotionDecoder {
     val gravY = buf.getShort(offset + 46) / ACCEL_SCALE_LSB_PER_G
     val gravZ = buf.getShort(offset + 48) / ACCEL_SCALE_LSB_PER_G
 
-    // Bytes [50:54]: float32 LE motion energy
-    val motionEnergy = if (offset + 54 <= payload.size) {
-      buf.getFloat(offset + 50).takeIf { it.isFinite() }
-    } else null
+    // Bytes [50:54]: float32 LE motion energy (explicitly unverified/experimental field)
+    val rawEnergy = buf.getFloat(offset + 50)
+    val experimentalEnergy = rawEnergy.takeIf { it.isFinite() }
+    if (experimentalEnergy == null) {
+      qualityFlags = qualityFlags or FLAG_EXPERIMENTAL_ENERGY_NAN
+    }
 
-    // Bytes [54:58]: u32 LE sample counter (increments by 4 per block, wraps at 65536)
-    val sampleCounter = if (offset + 58 <= payload.size) {
-      buf.getInt(offset + 54).toLong() and 0xFFFFFFFFL
-    } else null
+    // Bytes [54:58]: preserve original 4 counter bytes; expose u16 LE [54..55] AND u32 LE [54..57]
+    val counterBytes = payload.copyOfRange(offset + 54, offset + 58)
+    val counterU16 = buf.getShort(offset + 54).toLong() and 0xFFFFL
+    val counterU32 = buf.getInt(offset + 54).toLong() and 0xFFFFFFFFL
 
     return AirPodsFusedSample(
       sessionId = sessionId,
       sensorId = sensorId,
       earbudSide = earbudSide,
+      identitySource = identitySource,
+      connectionSegmentId = connectionSegmentId,
       segmentId = segmentId,
       sampleIndex = sampleIndex,
       sensorTimestampRaw = sensorTsRaw,
@@ -136,11 +147,18 @@ object FusedMotionDecoder {
       gravityXG = gravX,
       gravityYG = gravY,
       gravityZG = gravZ,
-      sampleCounter = sampleCounter,
+      sampleCounter = counterU16,
+      sampleCounterU32 = counterU32,
+      counterBytes54to57 = counterBytes,
       motionState = null,
-      motionEnergy = motionEnergy,
+      experimentalMotionEnergy = experimentalEnergy,
       qualityFlags = qualityFlags,
       rawPacketIndex = rawPacketIndex,
+      subPacketIndex = subPacketIndex,
+      generationCounter = generationCounter,
+      wireDeviceId = wireDeviceId,
+      rawSideBit = rawSideBit,
+      headerSideFlag = headerSideFlag,
       decoderVersion = DECODER_VERSION,
       isValid = true,
       originalReport = payload.copyOf()

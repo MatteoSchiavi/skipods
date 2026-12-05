@@ -135,22 +135,30 @@ class ExportManager(
       AirPodsSampleBinaryWriter.readAll(
         file = binFile,
         onFused = { s ->
-          val fileName = if (s.earbudSide == EarbudSide.LEFT) "imu_left_fused.csv" else "imu_right_fused.csv"
+          val fileName = when (s.earbudSide) {
+            EarbudSide.LEFT -> "imu_left_fused.csv"
+            EarbudSide.RIGHT -> "imu_right_fused.csv"
+            EarbudSide.UNKNOWN -> "imu_unknown_fused.csv"
+          }
           val w = writers.getOrPut(fileName) {
             BufferedWriter(FileWriter(File(sessionDir, fileName), false), 32 * 1024).apply {
               write(
-                "session_id,sensor_id,earbud_side,segment_id,sample_index,sensor_timestamp_raw," +
-                  "sensor_timestamp_ns,host_monotonic_ns,host_utc_ms,q_w,q_x,q_y,q_z," +
-                  "gyro_x_dps,gyro_y_dps,gyro_z_dps,user_accel_x_g,user_accel_y_g,user_accel_z_g," +
-                  "gravity_x_g,gravity_y_g,gravity_z_g,sample_counter,motion_state,motion_energy," +
-                  "quality_flags,raw_packet_index"
+                "session_id,sensor_id,earbud_side,identity_source,connection_segment_id,sensor_segment_id," +
+                  "sample_index,sensor_timestamp_raw,sensor_timestamp_ns,host_monotonic_ns,host_utc_ms," +
+                  "q_w,q_x,q_y,q_z,gyro_x_dps,gyro_y_dps,gyro_z_dps," +
+                  "user_accel_x_g,user_accel_y_g,user_accel_z_g,gravity_x_g,gravity_y_g,gravity_z_g," +
+                  "sample_counter_u16,sample_counter_u32,counter_bytes_54_57_hex,motion_state," +
+                  "experimental_motion_energy,quality_flags,raw_packet_index,sub_packet_index," +
+                  "generation_counter,wire_device_id,raw_side_bit,header_side_flag"
               )
               newLine()
             }
           }
+          val cHex = s.counterBytes54to57.joinToString("") { "%02x".format(it) }
           w.write(
             listOf(
-              s.sessionId, s.sensorId, s.earbudSide.label, s.segmentId, s.sampleIndex,
+              s.sessionId, s.sensorId, s.earbudSide.label, s.identitySource.name,
+              s.connectionSegmentId, s.segmentId, s.sampleIndex,
               s.sensorTimestampRaw?.toString() ?: "",
               s.sensorTimestampNs?.toString() ?: "",
               s.hostMonotonicNs, s.hostUtcMs,
@@ -159,33 +167,49 @@ class ExportManager(
               s.userAccelXG, s.userAccelYG, s.userAccelZG,
               s.gravityXG, s.gravityYG, s.gravityZG,
               s.sampleCounter?.toString() ?: "",
+              s.sampleCounterU32?.toString() ?: "",
+              cHex,
               s.motionState?.toString() ?: "",
-              s.motionEnergy?.toString() ?: "",
-              s.qualityFlags, s.rawPacketIndex
+              s.experimentalMotionEnergy?.toString() ?: "",
+              s.qualityFlags, s.rawPacketIndex, s.subPacketIndex,
+              s.generationCounter, s.wireDeviceId, s.rawSideBit, s.headerSideFlag
             ).joinToString(",")
           )
           w.newLine()
         },
         onRaw = { r ->
-          val fileName = if (r.earbudSide == EarbudSide.LEFT) "imu_left_raw.csv" else "imu_right_raw.csv"
+          val fileName = when (r.earbudSide) {
+            EarbudSide.LEFT -> "imu_left_raw.csv"
+            EarbudSide.RIGHT -> "imu_right_raw.csv"
+            EarbudSide.UNKNOWN -> "imu_unknown_raw.csv"
+          }
           val w = writers.getOrPut(fileName) {
             BufferedWriter(FileWriter(File(sessionDir, fileName), false), 32 * 1024).apply {
               write(
-                "session_id,sensor_id,stream_kind,earbud_side,segment_id,sample_index," +
-                  "sensor_timestamp_raw,host_monotonic_ns,host_utc_ms,raw_x,raw_y,raw_z," +
-                  "physical_x,physical_y,physical_z,units,status_flags,raw_packet_index"
+                "session_id,sensor_id,stream_kind,earbud_side,identity_source,connection_segment_id,sensor_segment_id," +
+                  "sample_index,sensor_timestamp_raw,host_monotonic_ns,host_utc_ms," +
+                  "raw_x,raw_y,raw_z,additional_raw_ints,physical_x,physical_y,physical_z," +
+                  "units,units_verified,layout_source,status_flags,raw_packet_index," +
+                  "sub_packet_index,generation_counter,wire_device_id"
               )
               newLine()
             }
           }
+          val px = if (r.unitsVerifiedFromDescriptor && !r.physicalX.isNaN()) r.physicalX.toString() else ""
+          val py = if (r.unitsVerifiedFromDescriptor && !r.physicalY.isNaN()) r.physicalY.toString() else ""
+          val pz = if (r.unitsVerifiedFromDescriptor && !r.physicalZ.isNaN()) r.physicalZ.toString() else ""
+          val extraStr = r.additionalRawInts.joinToString(";")
           w.write(
             listOf(
-              r.sessionId, r.sensorId, r.streamKind, r.earbudSide.label, r.segmentId, r.sampleIndex,
+              r.sessionId, r.sensorId, r.streamKind, r.earbudSide.label, r.identitySource.name,
+              r.connectionSegmentId, r.segmentId, r.sampleIndex,
               r.sensorTimestampRaw?.toString() ?: "",
               r.hostMonotonicNs, r.hostUtcMs,
-              r.rawX, r.rawY, r.rawZ,
-              r.physicalX, r.physicalY, r.physicalZ,
-              r.units, r.statusFlags?.toString() ?: "", r.rawPacketIndex
+              r.rawX, r.rawY, r.rawZ, extraStr,
+              px, py, pz,
+              r.units, r.unitsVerifiedFromDescriptor, r.layoutSource,
+              r.statusFlags?.toString() ?: "", r.rawPacketIndex,
+              r.subPacketIndex, r.generationCounter, r.wireDeviceId
             ).joinToString(",")
           )
           w.newLine()

@@ -6,7 +6,9 @@ import kotlin.math.sqrt
 data class SyncEstimate(
   val sourceId: String,
   val segmentId: Int,
+  val connectionSegmentId: Int = 1,
   val sampleCount: Long,
+  val zeroOrInvalidTimestampCount: Long = 0L,
   val slopeA: Double,
   val offsetBNs: Double,
   val driftPpm: Double,
@@ -16,14 +18,20 @@ data class SyncEstimate(
 )
 
 /**
- * Estimates affine clock mapping t_host_ns = a * t_sensor_ns + b per source and connection segment.
- * Handles timestamp rollover/resets by restarting regression on backward jumps.
+ * Estimates affine clock mapping t_host_ns = a * t_sensor_ns + b per physical sensor,
+ * connection segment, and sensor segment.
+ *
+ * - Rejects zero / negative timestamps from polluting the linear regression while tracking them
+ *   explicitly via [zeroOrInvalidTimestampCount].
+ * - Handles clock rollover or sensor resets cleanly on backward timestamp jumps.
  */
 class ClockDriftEstimator(
   private val sourceId: String,
-  private val segmentId: Int
+  private val segmentId: Int,
+  private val connectionSegmentId: Int = 1
 ) {
   private var n = 0L
+  private var zeroOrInvalidCount = 0L
   private var t0Sensor: Long = 0L
   private var t0Host: Long = 0L
   private var lastSensorTs: Long = Long.MIN_VALUE
@@ -37,8 +45,13 @@ class ClockDriftEstimator(
 
   @Synchronized
   fun addObservation(sensorTsNs: Long, hostMonotonicNs: Long) {
+    if (sensorTsNs <= 0L || hostMonotonicNs <= 0L) {
+      zeroOrInvalidCount++
+      return
+    }
+
     if (lastSensorTs != Long.MIN_VALUE && sensorTsNs < lastSensorTs) {
-      // Clock rollover or sensor reset detected -> reset regression window cleanly
+      // Clock rollover or sensor reset detected -> restart regression window cleanly
       resetCount++
       n = 0L
       sumX = 0.0
@@ -77,7 +90,9 @@ class ClockDriftEstimator(
       return SyncEstimate(
         sourceId = sourceId,
         segmentId = segmentId,
+        connectionSegmentId = connectionSegmentId,
         sampleCount = n,
+        zeroOrInvalidTimestampCount = zeroOrInvalidCount,
         slopeA = 1.0,
         offsetBNs = (t0Host - t0Sensor).toDouble(),
         driftPpm = 0.0,
@@ -98,7 +113,9 @@ class ClockDriftEstimator(
     return SyncEstimate(
       sourceId = sourceId,
       segmentId = segmentId,
+      connectionSegmentId = connectionSegmentId,
       sampleCount = n,
+      zeroOrInvalidTimestampCount = zeroOrInvalidCount,
       slopeA = a,
       offsetBNs = bNs,
       driftPpm = driftPpm,

@@ -44,7 +44,8 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.recording.SessionMarkerType
 import com.example.sensors.AcquisitionProfile
-import com.example.sensors.EarbudConnectionStatus
+import com.example.sensors.OperatingMode
+import com.example.sensors.StreamSourceState
 import com.example.ui.ApexSkiViewModel
 import com.example.ui.theme.AlpineMint
 import com.example.ui.theme.BlockerCoral
@@ -62,11 +63,13 @@ fun RecorderScreen(
 ) {
   val rec by viewModel.recorderState.collectAsStateWithLifecycle()
   val sampling by viewModel.samplingConfig.collectAsStateWithLifecycle()
+  val operatingMode by viewModel.operatingMode.collectAsStateWithLifecycle()
   val sessionName by viewModel.sessionNameDraft.collectAsStateWithLifecycle()
   val metaDraft by viewModel.metadataDraft.collectAsStateWithLifecycle()
   val markerNote by viewModel.markerNoteDraft.collectAsStateWithLifecycle()
   val leftStatus by viewModel.leftStatus.collectAsStateWithLifecycle()
   val rightStatus by viewModel.rightStatus.collectAsStateWithLifecycle()
+  val unknownStatus by viewModel.unknownStatus.collectAsStateWithLifecycle()
   val torsoInventory by viewModel.torsoInventory.collectAsStateWithLifecycle()
 
   var showCustomRates by remember { mutableStateOf(false) }
@@ -103,7 +106,7 @@ fun RecorderScreen(
             }
             StatusPill(
               text = viewModel.coordinator.currentDualMode().label,
-              color = if (leftStatus == EarbudConnectionStatus.DUAL_STREAM_VERIFIED) AlpineMint else GlacierCyan
+              color = if (leftStatus == StreamSourceState.DUAL_VERIFIED) AlpineMint else GlacierCyan
             )
           }
 
@@ -192,19 +195,31 @@ fun RecorderScreen(
       }
     }
 
-    // Source Readiness Summary
+    // Source Readiness Summary & Operating Mode
     item {
       Column(modifier = Modifier.widthIn(max = 680.dp)) {
         InstrumentCard {
-          Text("Active Sensor Readiness", style = MaterialTheme.typography.titleMedium)
+          Text("Active Sensor Readiness & Operating Mode", style = MaterialTheme.typography.titleMedium)
           val availableCount = torsoInventory.count { it.available }
-          Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+          FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
           ) {
-            StatusPill("Pixel Torso: $availableCount/${torsoInventory.size}", AlpineMint)
-            StatusPill("L: ${leftStatus.label}", if (leftStatus == EarbudConnectionStatus.DISCONNECTED) MistGray else GlacierCyan)
-            StatusPill("R: ${rightStatus.label}", if (rightStatus == EarbudConnectionStatus.DISCONNECTED) MistGray else GlacierCyan)
+            StatusPill("Torso: $availableCount/${torsoInventory.size}", AlpineMint)
+            StatusPill("L: ${leftStatus.label}", streamSourceColor(leftStatus))
+            StatusPill("R: ${rightStatus.label}", streamSourceColor(rightStatus))
+            if (unknownStatus == StreamSourceState.IDENTITY_UNKNOWN) {
+              StatusPill("Unk: ${unknownStatus.label}", SignalAmber)
+            }
+          }
+          FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OperatingMode.entries.forEach { mode ->
+              FilterChip(
+                selected = operatingMode == mode,
+                onClick = { viewModel.setOperatingMode(mode) },
+                label = { Text(mode.label) }
+              )
+            }
           }
         }
       }

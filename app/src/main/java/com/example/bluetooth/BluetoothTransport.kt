@@ -84,8 +84,10 @@ interface BluetoothTransport {
   val diagnostics: StateFlow<TransportDiagnostics>
   val incomingPackets: Flow<TimestampedPacket>
   val outgoingPackets: Flow<TimestampedPacket>
+  var onPacketCallback: ((TimestampedPacket) -> Unit)?
 
   suspend fun connect(deviceAddress: String, segmentId: Int): Result<Unit>
   suspend fun send(payload: ByteArray, segmentId: Int): Result<Unit>
   suspend fun disconnect()
+  fun syncPacketCounts() {}
 }
