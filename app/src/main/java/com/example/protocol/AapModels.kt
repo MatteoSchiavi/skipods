@@ -26,6 +26,7 @@ enum class EarbudIdentitySource(val label: String) {
   DEVICE_CONNECT_LOCATION_ID("Active DeviceConnect LocationID"),
   SERIAL_HASH_MATCH("Serial hash matched historical LocationID"),
   AMBIGUOUS_PRE_DEVICE_CONNECT("Awaiting DeviceConnect in current segment"),
+  AMBIGUOUS_SHARED_ROUTE("Two earbud descriptors claim the same route"),
   AMBIGUOUS_CLEAR_SIDE_BIT("Bit 6 clear without active descriptor"),
   UNRESOLVED("Unresolved")
 }

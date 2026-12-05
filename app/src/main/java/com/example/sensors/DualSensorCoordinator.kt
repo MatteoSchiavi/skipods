@@ -144,6 +144,8 @@ class DualSensorCoordinator(
   private var evidenceConnectionSegment = -1
   private var evidenceSensorSegment = -1
   private var lastOverlapCheckNs = 0L
+  private var lastPairedLeftNs = 0L
+  private var lastPairedRightNs = 0L
 
   @Volatile
   var activeSessionId: String = "unassigned"
@@ -167,6 +169,7 @@ class DualSensorCoordinator(
     }
 
     connectionManager.onStreamStopped = {
+      resetPhysicalIndependenceVerification()
       lastLeftArrivalNs = 0L
       lastRightArrivalNs = 0L
       lastUnknownArrivalNs = 0L
@@ -176,10 +179,7 @@ class DualSensorCoordinator(
     }
 
     connectionManager.aapSession.onPrimarySideChanged = { _, _, _ ->
-      dualPhysicalVerified = false
-      leftOnlyMotionPairs = 0
-      rightOnlyMotionPairs = 0
-      refreshStatuses(monoClockNs())
+      resetPhysicalIndependenceVerification()
     }
 
     // 1 Hz stats snapshot + stale freshness watchdog
@@ -198,17 +198,19 @@ class DualSensorCoordinator(
     refreshStatuses(monoClockNs())
   }
 
-  fun resetPhysicalIndependenceVerification() {
+  fun resetPhysicalIndependenceVerification() = connectionManager.betweenPackets {
     dualPhysicalVerified = false
     leftOnlyMotionPairs = 0
     rightOnlyMotionPairs = 0
+    lastOverlapCheckNs = 0
+    lastPairedLeftNs = 0
+    lastPairedRightNs = 0
     _dualIndependenceNote.value = "Reset — run controlled H3/H4/H5 movement test with both active"
     refreshStatuses(monoClockNs())
   }
 
   fun markDualIndependenceVerifiedIfOverlapping(): Boolean = connectionManager.betweenPackets {
     val now = monoClockNs()
-    val timeoutNs = _freshnessTimeoutMs.value * 1_000_000L
     val left = latestLeftForUi
     val right = latestRightForUi
     val conn = connectionManager.deviceRegistry.currentSegmentId()
@@ -216,7 +218,9 @@ class DualSensorCoordinator(
     val bothFresh = left != null && right != null &&
       left.connectionSegmentId == conn && right.connectionSegmentId == conn &&
       left.segmentId == segment && right.segmentId == segment &&
-      now - lastLeftArrivalNs in 0..timeoutNs && now - lastRightArrivalNs in 0..timeoutNs
+      connectionManager.deviceRegistry.resolveActiveDevice(left.wireDeviceId, left.headerSideFlag)?.side == EarbudSide.LEFT &&
+      connectionManager.deviceRegistry.resolveActiveDevice(right.wireDeviceId, right.headerSideFlag)?.side == EarbudSide.RIGHT &&
+      now - lastLeftArrivalNs in 0..500_000_000L && now - lastRightArrivalNs in 0..500_000_000L
     val verified = bothFresh && evidenceConnectionSegment == conn && evidenceSensorSegment == segment &&
       leftOnlyMotionPairs >= 5 && rightOnlyMotionPairs >= 5
     dualPhysicalVerified = verified
@@ -227,8 +231,22 @@ class DualSensorCoordinator(
     } else {
       _dualIndependenceNote.value = "Muovi un auricolare alla volta e tieni fermo l'altro. Sinistra: $leftOnlyMotionPairs · Destra: $rightOnlyMotionPairs"
     }
+    UsbDiagnostics.record("dual_verification") {
+      mapOf(
+        "verified" to verified, "connection_segment" to conn, "sensor_segment" to segment,
+        "left_only_motion_pairs" to leftOnlyMotionPairs, "right_only_motion_pairs" to rightOnlyMotionPairs
+      )
+    }
     refreshStatuses(now)
     verified
+  }
+
+  fun verifiedDualSegment(): Pair<Int, Int>? = connectionManager.betweenPackets {
+    val connection = connectionManager.deviceRegistry.currentSegmentId()
+    val segment = connectionManager.deviceRegistry.currentSensorSegmentId()
+    if (dualPhysicalVerified && verifiedConnectionSegment == connection && verifiedSensorSegment == segment) {
+      connection to segment
+    } else null
   }
 
   fun processDispatchedReport(report: DispatchedRemoteHidReport) {
@@ -491,15 +509,24 @@ class DualSensorCoordinator(
     val l = latestLeftForUi ?: return
     val r = latestRightForUi ?: return
     if (l.connectionSegmentId != r.connectionSegmentId || l.segmentId != r.segmentId ||
-      l.sensorId == r.sensorId || abs(l.hostMonotonicNs - r.hostMonotonicNs) > 40_000_000L ||
-      nowNs - lastOverlapCheckNs < 25_000_000L) return
-    lastOverlapCheckNs = nowNs
+      l.sensorId == r.sensorId || (l.wireDeviceId == r.wireDeviceId &&
+        (l.headerSideFlag and 2) == (r.headerSideFlag and 2)) ||
+      (l.sensorTimestampNs ?: 0L) <= 0L || (r.sensorTimestampNs ?: 0L) <= 0L ||
+      abs(l.hostMonotonicNs - r.hostMonotonicNs) > 40_000_000L) return
     if (evidenceConnectionSegment != l.connectionSegmentId || evidenceSensorSegment != l.segmentId) {
       evidenceConnectionSegment = l.connectionSegmentId
       evidenceSensorSegment = l.segmentId
       leftOnlyMotionPairs = 0
       rightOnlyMotionPairs = 0
+      lastOverlapCheckNs = 0
+      lastPairedLeftNs = 0
+      lastPairedRightNs = 0
     }
+    if (nowNs - lastOverlapCheckNs < 25_000_000L ||
+      l.hostMonotonicNs <= lastPairedLeftNs || r.hostMonotonicNs <= lastPairedRightNs) return
+    lastOverlapCheckNs = nowNs
+    lastPairedLeftNs = l.hostMonotonicNs
+    lastPairedRightNs = r.hostMonotonicNs
     val leftSpeed = abs(l.gyroXDps) + abs(l.gyroYDps) + abs(l.gyroZDps)
     val rightSpeed = abs(r.gyroXDps) + abs(r.gyroYDps) + abs(r.gyroZDps)
     if (leftSpeed > 30f && rightSpeed < 8f) leftOnlyMotionPairs++

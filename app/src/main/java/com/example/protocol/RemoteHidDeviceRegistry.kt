@@ -14,7 +14,10 @@ import java.util.concurrent.ConcurrentHashMap
  */
 class RemoteHidDeviceRegistry {
 
-  private val activeByWireId = ConcurrentHashMap<Int, VirtualHidDevice>()
+  private data class Route(val wireId: Int, val sideBit: Int)
+
+  private val activeByRoute = ConcurrentHashMap<Route, VirtualHidDevice>()
+  private val ambiguousRoutes = ConcurrentHashMap.newKeySet<Route>()
   private val historicalEntries = mutableListOf<VirtualHidDevice>()
   private val verifiedSerialToSide = ConcurrentHashMap<String, EarbudSide>()
 
@@ -37,7 +40,7 @@ class RemoteHidDeviceRegistry {
   fun startNewSegment(): Int {
     connectionSegmentId += 1
     sensorSegmentId += 1
-    activeByWireId.clear()
+    clearActive()
     publish()
     return connectionSegmentId
   }
@@ -45,7 +48,7 @@ class RemoteHidDeviceRegistry {
   @Synchronized
   fun invalidateActiveForPrimarySwitch(): Int {
     sensorSegmentId += 1
-    activeByWireId.clear()
+    clearActive()
     publish()
     return sensorSegmentId
   }
@@ -88,8 +91,17 @@ class RemoteHidDeviceRegistry {
       announcedAtMonotonicNs = monotonicNs
     )
 
-    // Wire deviceId uniquely addresses an active endpoint in this segment; replace any stale mapping.
-    activeByWireId[info.deviceId] = device
+    val route = route(info.deviceId, info.headerSideFlag)
+    val previous = activeByRoute[route]
+    val conflictingSide = previous != null && previous.side != EarbudSide.UNKNOWN &&
+      device.side != EarbudSide.UNKNOWN && previous.side != device.side
+    if (conflictingSide) {
+      ambiguousRoutes.add(route)
+      activeByRoute.remove(route)
+    } else if (route !in ambiguousRoutes && (previous == null || previous.side == EarbudSide.UNKNOWN ||
+        device.side != EarbudSide.UNKNOWN)) {
+      activeByRoute[route] = device
+    }
     historicalEntries += device
     if (historicalEntries.size > 256) {
       historicalEntries.removeAt(0)
@@ -99,36 +111,50 @@ class RemoteHidDeviceRegistry {
   }
 
   @Synchronized
-  fun unregisterDevice(deviceId: Int) {
-    activeByWireId.remove(deviceId)
+  fun unregisterDevice(deviceId: Int, headerSideFlag: Int = 0) {
+    val route = route(deviceId, headerSideFlag)
+    activeByRoute.remove(route)
+    ambiguousRoutes.remove(route)
     publish()
   }
 
   /**
-   * Resolves ONLY against currently active endpoints for the exact wire deviceId.
-   * Never guesses using fallback side bits or historical catalog entries from obsolete segments.
+   * Routes by the wire address only. The physical side comes from the current descriptor.
    */
-  fun resolveActiveDevice(wireDeviceId: Int): VirtualHidDevice? = activeByWireId[wireDeviceId]
+  fun resolveActiveDevice(wireDeviceId: Int, headerSideFlag: Int = 0): VirtualHidDevice? {
+    val route = route(wireDeviceId, headerSideFlag)
+    return if (route in ambiguousRoutes) null else activeByRoute[route]
+  }
+
+  fun isAmbiguous(wireDeviceId: Int, headerSideFlag: Int): Boolean =
+    route(wireDeviceId, headerSideFlag) in ambiguousRoutes
+
+  private fun route(wireDeviceId: Int, headerSideFlag: Int) = Route(wireDeviceId, (headerSideFlag ushr 1) and 1)
+
+  private fun clearActive() {
+    activeByRoute.clear()
+    ambiguousRoutes.clear()
+  }
 
   fun findDevmotion6Devices(): List<VirtualHidDevice> =
-    activeByWireId.values.filter { it.isDevmotion6 }
+    activeDevices.value.filter { it.isDevmotion6 }
 
   fun findRawAccelDevices(): List<VirtualHidDevice> =
-    activeByWireId.values.filter { it.isRawAccel }
+    activeDevices.value.filter { it.isRawAccel }
 
   fun findRawGyroDevices(): List<VirtualHidDevice> =
-    activeByWireId.values.filter { it.isRawGyro }
+    activeDevices.value.filter { it.isRawGyro }
 
   @Synchronized
   fun clear() {
-    activeByWireId.clear()
+    clearActive()
     historicalEntries.clear()
     verifiedSerialToSide.clear()
     publish()
   }
 
   private fun publish() {
-    _activeDevices.value = activeByWireId.values.sortedBy { it.deviceId }
+    _activeDevices.value = activeByRoute.values.sortedWith(compareBy({ it.deviceId }, { it.headerSideFlag }))
     _historicalCatalog.value = historicalEntries.toList()
   }
 }
@@ -145,9 +171,11 @@ object EarbudIdentityResolver {
     registry: RemoteHidDeviceRegistry,
     subPacket: RemoteHidSubPacket
   ): ResolvedEarbudIdentity {
-    val activeDev = registry.resolveActiveDevice(subPacket.deviceId)
+    val activeDev = registry.resolveActiveDevice(subPacket.deviceId, subPacket.headerSideFlag)
     if (activeDev == null) {
-      val src = if (subPacket.rawSideBit == 0) {
+      val src = if (registry.isAmbiguous(subPacket.deviceId, subPacket.headerSideFlag)) {
+        EarbudIdentitySource.AMBIGUOUS_SHARED_ROUTE
+      } else if (subPacket.rawSideBit == 0) {
         EarbudIdentitySource.AMBIGUOUS_PRE_DEVICE_CONNECT
       } else {
         EarbudIdentitySource.AMBIGUOUS_CLEAR_SIDE_BIT

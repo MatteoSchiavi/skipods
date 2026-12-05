@@ -41,6 +41,7 @@ enum class DualAcquisitionMode(val label: String) {
   PHONE_PLUS_LEFT("Phone + Left Boot (AirPod)"),
   PHONE_PLUS_RIGHT("Phone + Right Boot (AirPod)"),
   PHONE_PLUS_UNKNOWN("Phone + Unassigned AirPod"),
+  PHONE_PLUS_ALTERNATING("Phone + AirPods in succession"),
   PHONE_PLUS_DUAL_CANDIDATE("Phone + Dual Candidate (Unverified)"),
   PHONE_PLUS_DUAL("Phone + Dual Boot (Verified)")
 }

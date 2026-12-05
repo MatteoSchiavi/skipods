@@ -387,14 +387,16 @@ class AapSession(
                     setState(AapSessionState.SENSORS_READY)
                   }
                   publishDiagnosticsSnapshot()
-                  if (dev.isDevmotion6) {
+                  if (registry.isAmbiguous(dev.deviceId, dev.headerSideFlag)) {
+                    onLog("RemoteHID route collision: wire=${dev.deviceId} header=${dev.headerSideFlag}; physical identity unavailable")
+                  } else if (dev.isDevmotion6 && registry.resolveActiveDevice(dev.deviceId, dev.headerSideFlag) === dev) {
                     onActivationRequested?.invoke(dev, "DeviceConnect devmotion6 (id=${dev.deviceId}, side=${dev.side.label})")
                   }
                 }
               }
 
               RemoteHidKind.DEVICE_DISCONNECT -> {
-                registry.unregisterDevice(sub.deviceId)
+                registry.unregisterDevice(sub.deviceId, sub.headerSideFlag)
                 onLog("DeviceDisconnect: id=${sub.deviceId} (active association removed)")
                 publishDiagnosticsSnapshot()
               }

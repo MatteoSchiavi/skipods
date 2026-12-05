@@ -443,6 +443,8 @@ class ApexSkiViewModel(application: Application) : AndroidViewModel(application)
   }
 
   fun testSimultaneousStreams() {
+    if (recorderState.value.isRecording || recorderState.value.isFinalizing) return
+    coordinator.resetPhysicalIndependenceVerification()
     viewModelScope.launch {
       connectionManager.runSimultaneousStreamsExperiment(50)
     }

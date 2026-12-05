@@ -111,6 +111,10 @@ private class WrittenStream(val requestedHz: Double) {
     private set
   var continuity: FusedSampleContinuity? = null
     private set
+  var firstValidFusedArrivalNs = Long.MAX_VALUE
+    private set
+  var lastValidFusedArrivalNs = Long.MIN_VALUE
+    private set
 
   fun record(timestampNs: Long?, fused: AirPodsFusedSample?) {
     count++
@@ -121,6 +125,10 @@ private class WrittenStream(val requestedHz: Double) {
     if (fused != null) {
       val tracker = continuity ?: FusedSampleContinuity(requestedHz).also { continuity = it }
       tracker.observe(timestampNs, fused.sampleCounter)
+      if (timestampNs != null && timestampNs > 0) {
+        firstValidFusedArrivalNs = minOf(firstValidFusedArrivalNs, fused.hostMonotonicNs)
+        lastValidFusedArrivalNs = maxOf(lastValidFusedArrivalNs, fused.hostMonotonicNs)
+      }
     }
   }
 }
@@ -182,6 +190,7 @@ class SessionRecorder(
   private var startMonotonicNs: Long = 0L
 
   private val driftEstimators = mutableMapOf<WrittenStreamKey, ClockDriftEstimator>()
+  private val verifiedDualSegments = mutableSetOf<Pair<Int, Int>>()
   private val phoneCount = AtomicLong(0)
   private val airPodCount = AtomicLong(0)
   private val packetCount = AtomicLong(0)
@@ -263,6 +272,7 @@ class SessionRecorder(
       overflowCount.set(0)
       overflowReported.set(0)
       driftEstimators.clear()
+      verifiedDualSegments.clear()
       writtenStreams.clear()
       signalObservationCounts.clear()
       capturePaused = false
@@ -350,6 +360,8 @@ class SessionRecorder(
           val segment = connectionManager.deviceRegistry.currentSegmentId()
           val primary = connectionManager.aapSession.primarySide.value
           val imu = connectionManager.imuStreamStatus.value
+          val verifiedDual = coordinator.verifiedDualSegment()
+          verifiedDual?.let { verifiedDualSegments.add(it) }
           if (connection != previousConnection || segment != previousSegment) {
             val marker = when {
               connection == TransportConnectionState.CONNECTED -> SessionMarkerType.SOURCE_CONNECTED
@@ -377,7 +389,7 @@ class SessionRecorder(
             airPodSamplesWritten = airPodCount.get(),
             rawPacketsWritten = packetCount.get(),
             expectsAirPods = state.expectsAirPods || connection == TransportConnectionState.CONNECTED,
-            expectedAirPodSides = state.expectedAirPodSides + expectedAirPodSides(),
+            expectedAirPodSides = if (verifiedDual != null) verifiedDualSides else emptySet(),
             lastPhoneWriteNs = minOf(lastPhoneAccelWriteNs.get(), lastPhoneGyroWriteNs.get()),
             lastAirPodWriteNs = lastAirPodWriteNs.get(),
             lastLeftWriteNs = lastLeftWriteNs.get(),
@@ -505,6 +517,7 @@ class SessionRecorder(
       ch?.close()
       writerJob?.await()
       tickerJob?.cancelAndJoin()
+      coordinator.verifiedDualSegment()?.let { verifiedDualSegments.add(it) }
 
       connectionManager.publishCoherentUiSnapshots()
 
@@ -513,7 +526,7 @@ class SessionRecorder(
           endUtcMs = endUtc,
           endMonotonicNs = endMono,
           operatingMode = connectionManager.operatingMode.value,
-          dualMode = coordinator.currentDualMode()
+          dualMode = recordedAirPodMode()
         )
         File(dir, "metadata.json").writeSessionText(JsonSerializer.sessionMetadataToJson(finalMeta))
       }
@@ -909,11 +922,34 @@ class SessionRecorder(
     connectionManager.pipelineMetrics.stage8SamplesWrittenToStorage.incrementAndGet()
   }
 
-  private fun expectedAirPodSides(): Set<EarbudSide> = when (coordinator.currentDualMode()) {
-    DualAcquisitionMode.PHONE_PLUS_LEFT -> setOf(EarbudSide.LEFT)
-    DualAcquisitionMode.PHONE_PLUS_RIGHT -> setOf(EarbudSide.RIGHT)
-    DualAcquisitionMode.PHONE_PLUS_DUAL -> setOf(EarbudSide.LEFT, EarbudSide.RIGHT)
-    else -> emptySet()
+  // A single stream can hand off to either earbud. Only verified dual acquisition requires both.
+  private val verifiedDualSides = setOf(EarbudSide.LEFT, EarbudSide.RIGHT)
+  private fun expectedAirPodSides(): Set<EarbudSide> =
+    if (coordinator.verifiedDualSegment() != null) verifiedDualSides else emptySet()
+
+  private fun recordedAirPodMode(): DualAcquisitionMode {
+    val left = writtenStreams.filterKeys { it.name == "imu_left_fused" }
+    val right = writtenStreams.filterKeys { it.name == "imu_right_fused" }
+    if (left.isEmpty() || right.isEmpty()) return when {
+      left.isNotEmpty() -> DualAcquisitionMode.PHONE_PLUS_LEFT
+      right.isNotEmpty() -> DualAcquisitionMode.PHONE_PLUS_RIGHT
+      writtenStreams.keys.any { it.name.startsWith("imu_") } -> DualAcquisitionMode.PHONE_PLUS_UNKNOWN
+      else -> DualAcquisitionMode.PHONE_ONLY
+    }
+
+    var overlapping = false
+    for ((lKey, l) in left) {
+      val connection = lKey.connectionSegmentId ?: continue
+      val segment = lKey.segmentId ?: continue
+      for ((rKey, r) in right) {
+        if (connection != rKey.connectionSegmentId || segment != rKey.segmentId ||
+          maxOf(l.firstValidFusedArrivalNs, r.firstValidFusedArrivalNs) >=
+          minOf(l.lastValidFusedArrivalNs, r.lastValidFusedArrivalNs)) continue
+        if ((connection to segment) in verifiedDualSegments) return DualAcquisitionMode.PHONE_PLUS_DUAL
+        overlapping = true
+      }
+    }
+    return if (overlapping) DualAcquisitionMode.PHONE_PLUS_DUAL_CANDIDATE else DualAcquisitionMode.PHONE_PLUS_ALTERNATING
   }
 
   private fun recordAirPodArrival(side: EarbudSide, hostNs: Long) {

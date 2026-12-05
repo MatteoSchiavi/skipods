@@ -80,6 +80,7 @@ class AirPodsConnectionManager(
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
   private val commandMutex = Mutex()
   private val connectionMutex = Mutex()
+  private val dualProbeMutex = Mutex()
 
   val pipelineMetrics = AcquisitionPipelineMetrics()
 
@@ -465,16 +466,24 @@ class AirPodsConnectionManager(
     return transportDiagnostics.value.state == TransportConnectionState.CONNECTED
   }
 
-  private suspend fun sendHostConnect(connection: Int, reason: String, recoverySegment: Int? = null): Boolean =
+  private suspend fun sendHostConnect(
+    connection: Int,
+    reason: String,
+    recoverySegment: Int? = null,
+    sideBit: Int = 0,
+    requiredSensorSegment: Int? = null
+  ): Boolean =
     commandMutex.withLock {
       if (connection != deviceRegistry.currentSegmentId() ||
         transportDiagnostics.value.state != TransportConnectionState.CONNECTED) return@withLock false
+      if (requiredSensorSegment != null &&
+        requiredSensorSegment != deviceRegistry.currentSensorSegmentId()) return@withLock false
       if (recoverySegment != null && !shouldSendImuRecovery(connection, recoverySegment)) return@withLock false
       val generation = aapSession.nextGeneration()
-      val packet = RemoteHidEncoder.encodeHostConnect(generation, sideBit = 0)
+      val packet = RemoteHidEncoder.encodeHostConnect(generation, sideBit)
       val sent = transport.send(packet, connection).isSuccess
       if (sent) aapSession.recordHostConnectSent(packet, generation)
-      appendLog("TX RemoteHID HostConnect ($reason, gen=$generation): sent=$sent hex=${packet.toCompactHex()}")
+      appendLog("TX RemoteHID HostConnect ($reason, gen=$generation, sideBit=$sideBit): sent=$sent hex=${packet.toCompactHex()}")
       sent
     }
 
@@ -542,7 +551,7 @@ class AirPodsConnectionManager(
   ): Boolean = commandMutex.withLock {
     if (device.connectionSegmentId != deviceRegistry.currentSegmentId() ||
       device.segmentId != deviceRegistry.currentSensorSegmentId() ||
-      deviceRegistry.resolveActiveDevice(device.deviceId) !== device ||
+      deviceRegistry.resolveActiveDevice(device.deviceId, device.headerSideFlag) !== device ||
       (targetHz > 0 && !autoMotionEnabled) ||
       (duringRecovery && !shouldSendImuRecovery(device.connectionSegmentId, device.segmentId))) {
       return@withLock false
@@ -648,6 +657,8 @@ class AirPodsConnectionManager(
     var sent = 0
     val segId = deviceRegistry.currentSegmentId()
     for (dev in targets) {
+      if (dev.connectionSegmentId != segId ||
+        deviceRegistry.resolveActiveDevice(dev.deviceId, dev.headerSideFlag) !== dev) continue
       val sideBit = (dev.headerSideFlag ushr 1) and 0x01
       val gen = aapSession.nextGeneration()
       val pkt = RemoteHidEncoder.encodeSetReportInterval(
@@ -679,8 +690,10 @@ class AirPodsConnectionManager(
       val segId = deviceRegistry.currentSegmentId()
       val allActive = (deviceRegistry.findDevmotion6Devices() +
         deviceRegistry.findRawAccelDevices() +
-        deviceRegistry.findRawGyroDevices()).distinctBy { it.deviceId }
+        deviceRegistry.findRawGyroDevices())
       for (dev in allActive) {
+        if (dev.connectionSegmentId != segId ||
+          deviceRegistry.resolveActiveDevice(dev.deviceId, dev.headerSideFlag) !== dev) continue
         val gen = aapSession.nextGeneration()
         val pkt = RemoteHidEncoder.encodeSetReportInterval(
           deviceId = dev.deviceId,
@@ -748,52 +761,65 @@ class AirPodsConnectionManager(
     }
   }
 
-  /**
-   * Section 12 & 13: Controlled bounded dual-earbud & simultaneous raw accel/gyro probe.
-   * Logs every SetReport request and response status byte without altering identity resolution.
-   */
+  /** Requests discovery on the other RemoteHID route, then configures only announced fused endpoints. */
   suspend fun runSimultaneousStreamsExperiment(targetHz: Int = 50) {
-    val segId = deviceRegistry.currentSegmentId()
-    val intervalUs = 1_000_000 / targetHz.coerceAtLeast(25)
-    val motionDevs = deviceRegistry.activeDevices.value.filter { it.isDevmotion6 || it.isRawAccel || it.isRawGyro }
-    if (motionDevs.isEmpty()) {
-      _experimentSummary.value = "Simultaneous probe aborted: 0 motion services active."
-      return
-    }
-    var txCount = 0
-    commandMutex.withLock {
-      // 1. Activate all announced motion services (devmotion6 + raw accel + raw gyro)
-      for (dev in motionDevs) {
-        val gen = aapSession.nextGeneration()
-        val pkt = RemoteHidEncoder.encodeSetReportInterval(
-          deviceId = dev.deviceId,
-          generationCounter = gen,
-          intervalUs = intervalUs,
-          reportId = 1,
-          reportType = 2,
-          sideBit = (dev.headerSideFlag ushr 1) and 0x01
-        )
-        transport.send(pkt, segId)
-        txCount++
-        appendLog("SIMULTANEOUS ACTIVATE dev=${dev.deviceId} (${dev.accessoryService ?: dev.serviceName}, side=${dev.side.label}): ${pkt.toCompactHex()}")
-        delay(120)
+    if (!dualProbeMutex.tryLock()) return
+    try {
+      val (connection, segment) = betweenPackets {
+        deviceRegistry.currentSegmentId() to deviceRegistry.currentSensorSegmentId()
       }
-      // 2. Bounded research probe: send raw accel/gyro SetReport with flipped sideBit & bit 6 (0x40)
-      val accelRawId = deviceRegistry.findRawAccelDevices().firstOrNull()?.rawDeviceId ?: AapProtocolConstants.FALLBACK_DEVICE_ID_ACCEL
-      val gyroRawId = deviceRegistry.findRawGyroDevices().firstOrNull()?.rawDeviceId ?: AapProtocolConstants.FALLBACK_DEVICE_ID_GYRO
-      for (rawId in listOf(accelRawId, gyroRawId)) {
-        for ((wireId, sb) in listOf((rawId or 0x40) to 0, (rawId or 0x40) to 1, rawId to 1)) {
-          val gen = aapSession.nextGeneration()
-          val pkt = RemoteHidEncoder.encodeSetReportInterval(wireId, gen, intervalUs, 1, 2, sb)
-          transport.send(pkt, segId)
-          txCount++
-          appendLog("SIMULTANEOUS RESEARCH PROBE wireId=$wireId (raw=$rawId, bit6=${(wireId ushr 6) and 1}) sideBit=$sb: ${pkt.toCompactHex()}")
-          delay(120)
+      fun endpoints() = deviceRegistry.findDevmotion6Devices().filter {
+        it.side != EarbudSide.UNKNOWN && it.connectionSegmentId == connection && it.segmentId == segment
+      }
+      val initial = endpoints()
+      if (initial.isEmpty() || transportDiagnostics.value.state != TransportConnectionState.CONNECTED) {
+        _experimentSummary.value = "Prova doppio IMU: attendi che almeno un AirPod trasmetta."
+        return
+      }
+      _experimentSummary.value = "Prova doppio IMU: ricerca del secondo servizio in corso."
+      if (initial.map { it.side }.distinct().size < 2) {
+        val routeBit = ((initial.first().headerSideFlag ushr 1) and 1) xor 1
+        if (!sendHostConnect(connection, "dual discovery", sideBit = routeBit, requiredSensorSegment = segment)) {
+          _experimentSummary.value = "Prova doppio IMU: richiesta al secondo servizio non inviata."
+          return
+        }
+        delay(4_000L)
+      }
+      val found = endpoints()
+      if (found.map { it.side }.distinct().size < 2) {
+        val sides = found.map { it.side.label }.distinct().joinToString(", ").ifEmpty { "nessuno" }
+        _experimentSummary.value = "Prova doppio IMU: servizi indipendenti annunciati per $sides."
+      } else {
+        val sent = requestDualImuStreams(connection, segment, found, targetHz)
+        _experimentSummary.value = if (sent) {
+          "Richiesti $targetHz Hz su entrambi. Muovi un AirPod alla volta, poi premi Verify Dual."
+        } else {
+          "Prova doppio IMU: comando incompleto o servizio cambiato durante l’avvio."
         }
       }
+    } finally {
+      appendLog(_experimentSummary.value)
+      dualProbeMutex.unlock()
     }
-    _experimentSummary.value = "Simultaneous probe sent $txCount bounded requests @ ${targetHz}Hz. Check SetReport response statuses & InputReport streams."
-    appendLog(_experimentSummary.value)
+  }
+
+  private suspend fun requestDualImuStreams(
+    connection: Int, segment: Int, endpoints: List<VirtualHidDevice>, targetHz: Int
+  ): Boolean {
+    val ready = betweenPackets {
+      if (deviceRegistry.currentSegmentId() != connection ||
+        deviceRegistry.currentSensorSegmentId() != segment) return@betweenPackets false
+      requestedStreamHz = targetHz
+      if (!autoMotionEnabled) imuRecovery.reset()
+      autoMotionEnabled = true
+      true
+    }
+    if (!ready) return false
+    val sidesStarted = mutableSetOf<EarbudSide>()
+    for (device in endpoints) {
+      if (activateDevmotionDevice(device, targetHz, "Dual devmotion6")) sidesStarted.add(device.side)
+    }
+    return sidesStarted.size == 2
   }
 
   internal fun observeMotion(arrivalNs: Long, fused: AirPodsFusedSample? = null) {

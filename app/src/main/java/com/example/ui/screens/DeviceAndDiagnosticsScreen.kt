@@ -64,6 +64,7 @@ fun DeviceAndDiagnosticsScreen(
   val selected by viewModel.selectedDevice.collectAsStateWithLifecycle()
   val diag by viewModel.transportDiagnostics.collectAsStateWithLifecycle()
   val imuStatus by viewModel.connectionManager.imuStreamStatus.collectAsStateWithLifecycle()
+  val recorder by viewModel.recorderState.collectAsStateWithLifecycle()
   val aapState by viewModel.aapState.collectAsStateWithLifecycle()
   val aapDiag by viewModel.aapDiagnostics.collectAsStateWithLifecycle()
   val battery by viewModel.batteryNotification.collectAsStateWithLifecycle()
@@ -283,9 +284,9 @@ fun DeviceAndDiagnosticsScreen(
                 ) { Text("Test Right") }
                 OutlinedButton(
                   onClick = { viewModel.testSimultaneousStreams() },
-                  enabled = diag.state == TransportConnectionState.CONNECTED,
+                  enabled = diag.state == TransportConnectionState.CONNECTED && !recorder.isRecording && !recorder.isFinalizing,
                   modifier = Modifier.testTag("lab_test_simultaneous_button")
-                ) { Text("Test Simultaneous") }
+                ) { Text("Prova doppio IMU") }
                 listOf(50, 100).forEach { hz ->
                   OutlinedButton(
                     onClick = { viewModel.runThroughputBenchmark(hz) },

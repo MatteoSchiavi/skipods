@@ -13,6 +13,8 @@ import com.example.recording.SessionRecorder
 import com.example.sensors.AndroidSensorSample
 import com.example.sensors.AndroidSensorSource
 import com.example.sensors.DualSensorCoordinator
+import com.example.sensors.DualAcquisitionMode
+import com.example.sensors.MousePodsCaptureFixtures
 import com.example.sensors.SamplingConfig
 import com.example.storage.ExportManager
 import com.example.storage.JsonSerializer
@@ -34,6 +36,34 @@ import java.io.File
 @Config(sdk = [34], application = Application::class)
 class SessionRecorderTest {
   @get:Rule val folder = TemporaryFolder()
+
+  @Test
+  fun `recorded handoff preserves both sides without classifying them as simultaneous`() = runBlocking {
+    val context = ApplicationProvider.getApplicationContext<Application>()
+    val connection = AirPodsConnectionManager(context)
+    val phone = AndroidSensorSource(context)
+    val export = ExportManager(folder.root)
+    val repository = SessionRepository(folder.root, export)
+    val coordinator = DualSensorCoordinator(connection, phone)
+    val recorder = SessionRecorder(
+      context, coordinator, connection, CalibrationEngine(), ClockAnchorManager(), repository, export
+    )
+    val id = recorder.startSession("Handoff", SamplingConfig()).getOrThrow()
+    val now = SystemClock.elapsedRealtimeNanos()
+    for (location in 1..2) {
+      connection.deviceRegistry.invalidateActiveForPrimarySwitch()
+      val descriptor = MousePodsCaptureFixtures.buildSampleDeviceConnectFrame(deviceId = 7, locationId = location)
+      connection.aapSession.handleIncomingPacket(descriptor, now + location * 10_000_000L, location.toLong())
+      val frame = MousePodsCaptureFixtures.buildDevmotion6InputReportFrame(deviceId = 7)
+      connection.aapSession.handleIncomingPacket(frame, now + location * 20_000_000L, location + 2L)
+        .forEach(coordinator::processDispatchedReport)
+    }
+    assertTrue(recorder.state.value.expectedAirPodSides.isEmpty())
+    recorder.stopSession().getOrThrow()
+    val file = File(repository.sessionsRoot, "$id/metadata.json")
+    val metadata = checkNotNull(JsonSerializer.sessionMetadataFromJson(file.readText()))
+    assertEquals(DualAcquisitionMode.PHONE_PLUS_ALTERNATING, metadata.dualMode)
+  }
 
   @Test
   fun `each session writes its own samples and automatic boundaries`() = runBlocking {

@@ -16,8 +16,8 @@ android {
     applicationId = "com.aistudio.apexski.kxzqmv"
     minSdk = 24
     targetSdk = 36
-    versionCode = 4
-    versionName = "2.4.1"
+    versionCode = 5
+    versionName = "2.4.2"
     buildConfigField("boolean", "USB_DIAGNOSTICS", "false")
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"

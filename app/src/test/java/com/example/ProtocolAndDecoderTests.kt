@@ -40,6 +40,43 @@ import kotlin.math.abs
 class ProtocolAndDecoderTests {
 
   @Test
+  fun `two physical sides can share the wire ID on separate routes without overwriting`() {
+    val registry = RemoteHidDeviceRegistry()
+    val session = AapSession(registry) {}
+    val right = MousePodsCaptureFixtures.buildSampleDeviceConnectFrame(deviceId = 7, locationId = 1)
+    val left = MousePodsCaptureFixtures.buildSampleDeviceConnectFrame(deviceId = 7, locationId = 2)
+    session.handleIncomingPacket(right, 1_000_000, 1)
+    session.handleIncomingPacket(left.copyOf().apply { this[15] = 2 }, 2_000_000, 2)
+    val r = MousePodsCaptureFixtures.buildDevmotion6InputReportFrame(deviceId = 7, sideBit = 0)
+    val l = MousePodsCaptureFixtures.buildDevmotion6InputReportFrame(deviceId = 7, sideBit = 1)
+    assertEquals(EarbudSide.RIGHT, session.handleIncomingPacket(r, 3_000_000, 3).single().resolvedSide)
+    assertEquals(EarbudSide.LEFT, session.handleIncomingPacket(l, 4_000_000, 4).single().resolvedSide)
+    assertEquals(2, registry.findDevmotion6Devices().size)
+    registry.unregisterDevice(7, 2)
+    assertEquals(EarbudSide.RIGHT, registry.resolveActiveDevice(7, 0)?.side)
+    assertNull(registry.resolveActiveDevice(7, 2))
+  }
+
+  @Test
+  fun `same wire ID and route claimed by both ears cannot establish a second data stream`() {
+    val registry = RemoteHidDeviceRegistry()
+    val session = AapSession(registry) {}
+    for (location in 1..2) {
+      val descriptor = MousePodsCaptureFixtures.buildSampleDeviceConnectFrame(deviceId = 7, locationId = location)
+      session.handleIncomingPacket(descriptor, location * 1_000_000L, location.toLong())
+    }
+    val frame = MousePodsCaptureFixtures.buildDevmotion6InputReportFrame(deviceId = 7)
+    val sample = session.handleIncomingPacket(frame, 3_000_000, 3).single()
+    assertEquals(EarbudSide.UNKNOWN, sample.resolvedSide)
+    assertEquals(EarbudIdentitySource.AMBIGUOUS_SHARED_ROUTE, sample.identitySource)
+    assertTrue(registry.findDevmotion6Devices().isEmpty())
+    registry.startNewSegment()
+    val left = MousePodsCaptureFixtures.buildSampleDeviceConnectFrame(deviceId = 7, locationId = 2)
+    session.handleIncomingPacket(left, 4_000_000, 4)
+    assertEquals(EarbudSide.LEFT, session.handleIncomingPacket(frame, 5_000_000, 5).single().resolvedSide)
+  }
+
+  @Test
   fun `IMU recovery waits for services and samples and retries once per outage`() {
     val recovery = ImuRecovery()
     val second = 1_000_000_000L
