@@ -6,8 +6,8 @@ import com.example.sensors.OperatingMode
 import com.example.sensors.SamplingConfig
 
 enum class SessionMarkerType(val isManual: Boolean, val label: String) {
-  SESSION_START(true, "Session Start"),
-  SESSION_END(true, "Session End"),
+  SESSION_START(false, "Session Start"),
+  SESSION_END(false, "Session End"),
   RUN_START(true, "Run Start"),
   RUN_END(true, "Run End"),
   CALIBRATION_START(true, "Calibration Start"),

@@ -1,0 +1,91 @@
+package com.example
+
+import android.app.Application
+import android.hardware.Sensor
+import android.os.SystemClock
+import androidx.test.core.app.ApplicationProvider
+import com.example.bluetooth.AirPodsConnectionManager
+import com.example.calibration.CalibrationEngine
+import com.example.recording.SessionMarkerType
+import com.example.recording.SessionRecorder
+import com.example.sensors.AndroidSensorSample
+import com.example.sensors.AndroidSensorSource
+import com.example.sensors.DualSensorCoordinator
+import com.example.sensors.SamplingConfig
+import com.example.storage.ExportManager
+import com.example.storage.JsonSerializer
+import com.example.storage.SessionRepository
+import com.example.synchronization.ClockAnchorManager
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import java.io.File
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34], application = Application::class)
+class SessionRecorderTest {
+  @get:Rule val folder = TemporaryFolder()
+
+  @Test
+  fun `each session writes its own samples and automatic boundaries`() = runBlocking {
+    val context = ApplicationProvider.getApplicationContext<Application>()
+    val connection = AirPodsConnectionManager(context)
+    val phone = AndroidSensorSource(context)
+    val export = ExportManager(folder.root)
+    val repository = SessionRepository(folder.root, export)
+    val recorder = SessionRecorder(
+      context, DualSensorCoordinator(connection, phone), connection, CalibrationEngine(),
+      ClockAnchorManager(), repository, export
+    )
+    val config = SamplingConfig()
+    val first = recorder.startSession("First", config).getOrThrow()
+    val oldSink = checkNotNull(phone.onSampleForRecorder)
+    val now = SystemClock.elapsedRealtimeNanos()
+    val sample = AndroidSensorSample(Sensor.TYPE_ACCELEROMETER, 3, now, now, floatArrayOf(0f, 0f, 9.81f))
+    oldSink(sample, 1L)
+    recorder.addMarker(SessionMarkerType.SESSION_START)
+    recorder.addMarker(SessionMarkerType.SESSION_END)
+    recorder.addMarker(SessionMarkerType.RUN_START)
+    assertTrue(recorder.startSession("Overlapping", config).isFailure)
+    assertEquals(first, recorder.stopSession().getOrThrow())
+    assertEquals(null, recorder.stopSession().getOrThrow())
+
+    val second = recorder.startSession("Second", config).getOrThrow()
+    oldSink(sample, 2L)
+    assertEquals(second, recorder.stopSession().getOrThrow())
+    assertFalse(recorder.state.value.isRecording)
+
+    val firstDir = File(repository.sessionsRoot, first)
+    val secondDir = File(repository.sessionsRoot, second)
+    assertEvents(firstDir, listOf("SESSION_START", "RUN_START", "SESSION_END"))
+    assertEvents(secondDir, listOf("SESSION_START", "SESSION_END"))
+    assertWrittenCount(firstDir, 1L)
+    assertWrittenCount(secondDir, 0L)
+  }
+
+  private fun assertEvents(dir: File, types: List<String>) {
+    val events = File(dir, "events.jsonl").readLines().map { checkNotNull(JsonSerializer.parseObject(it)) }
+    assertEquals(types, events.map { it["type"] })
+    val metadata = checkNotNull(JsonSerializer.sessionMetadataFromJson(File(dir, "metadata.json").readText()))
+    assertEquals(metadata.startMonotonicNs, (events.first()["monotonic_ns"] as Number).toLong())
+    assertEquals(metadata.endMonotonicNs, (events.last()["monotonic_ns"] as Number).toLong())
+    assertEquals(false, events.first()["is_manual"])
+    assertEquals(false, events.last()["is_manual"])
+  }
+
+  private fun assertWrittenCount(dir: File, expected: Long) {
+    val report = checkNotNull(JsonSerializer.parseObject(File(dir, "quality_report.json").readText()))
+    val metrics = report["pipeline_9_stage_metrics"] as Map<*, *>
+    assertEquals(expected, (metrics["stage_7_samples_accepted_by_recorder_queue"] as Number).toLong())
+    assertEquals(expected, (metrics["stage_8_samples_written_to_storage"] as Number).toLong())
+    val streams = report["streams"] as List<*>
+    assertEquals(expected, streams.sumOf { ((it as Map<*, *>)["sample_count"] as Number).toLong() })
+  }
+}

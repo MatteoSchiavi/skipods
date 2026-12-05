@@ -9,6 +9,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.ApexSkiApplication
+import com.example.BuildConfig
 import com.example.calibration.CalibrationPhase
 import com.example.calibration.CalibrationTarget
 import com.example.protocol.AapSessionState
@@ -168,7 +169,7 @@ class ApexSkiViewModel(application: Application) : AndroidViewModel(application)
       phoneModel = "${Build.MANUFACTURER} ${Build.MODEL}",
       androidRelease = Build.VERSION.RELEASE ?: "",
       androidBuild = Build.DISPLAY ?: "",
-      appVersion = "2.3.0"
+      appVersion = BuildConfig.VERSION_NAME
     )
   )
   val metadataDraft: StateFlow<SessionMetadata> = _metadataDraft.asStateFlow()
@@ -507,8 +508,12 @@ class ApexSkiViewModel(application: Application) : AndroidViewModel(application)
         val svcIntent = Intent(app, RecordingForegroundService::class.java).apply {
           action = RecordingForegroundService.ACTION_START
         }
-        ContextCompat.startForegroundService(app, svcIntent)
-        _statusBanner.value = "Recording started: $sessionId"
+        runCatching { ContextCompat.startForegroundService(app, svcIntent) }
+          .onSuccess { _statusBanner.value = "Recording started: $sessionId" }
+          .onFailure { error ->
+            sessionRecorder.stopSession()
+            _statusBanner.value = "Servizio di registrazione non avviato. ${error.message.orEmpty()}"
+          }
       }.onFailure { err ->
         _statusBanner.value = "Failed to start recording: ${err.message}"
       }

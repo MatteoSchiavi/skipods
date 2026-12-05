@@ -94,7 +94,12 @@ fun RecorderScreen(
           ) {
             Column {
               Text(
-                text = if (rec.isRecording) "ACQUISITION ACTIVE" else "STANDBY INSTRUMENT",
+                text = when {
+                  rec.recordingError != null -> "REGISTRAZIONE INTERROTTA"
+                  rec.isFinalizing -> "SALVATAGGIO IN CORSO"
+                  rec.isRecording -> "ACQUISITION ACTIVE"
+                  else -> "STANDBY INSTRUMENT"
+                },
                 style = MaterialTheme.typography.labelSmall,
                 color = if (rec.isRecording) AlpineMint else MistGray
               )
@@ -133,6 +138,10 @@ fun RecorderScreen(
             )
           }
 
+          rec.recordingError?.let { error ->
+            Text(error, style = MaterialTheme.typography.bodyMedium, color = BlockerCoral)
+          }
+
           if (rec.isRecording) {
             val qRatio = (rec.queueDepth.toFloat() / rec.queueCapacity.coerceAtLeast(1)).coerceIn(0f, 1f)
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -165,6 +174,7 @@ fun RecorderScreen(
 
           Button(
             onClick = { if (rec.isRecording) viewModel.stopRecording() else viewModel.startRecording() },
+            enabled = !rec.isFinalizing,
             modifier = Modifier
               .fillMaxWidth()
               .height(54.dp)

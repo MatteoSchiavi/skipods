@@ -230,39 +230,36 @@ object JsonSerializer {
     syncEstimates: List<SyncEstimate>,
     missingStreamsDocumented: List<String>,
     operatingMode: OperatingMode = OperatingMode.DEEP_DIAGNOSTICS,
-    pipelineMetrics: PipelineMetricsSnapshot? = null
+    pipelineMetrics: PipelineMetricsSnapshot? = null,
+    framesWithPreSessionBytes: Long,
+    phoneFifoDrained: Boolean,
+    rawPacketsWritten: Long
   ): String = buildString {
     appendLine("{")
     appendLine("""  "session_id": ${escape(sessionId)},""")
     appendLine("""  "operating_mode": ${escape(operatingMode.name)},""")
     appendLine("""  "duration_ms": $durationMs,""")
     appendLine("""  "queue_overflows": $queueOverflows,""")
+    appendLine("""  "decoder_errors_scope": "connection_diagnostics_snapshot_at_stop",""")
     appendLine("""  "decoder_errors": $decoderErrors,""")
+    appendLine("""  "frames_with_pre_session_or_missing_initial_packet": $framesWithPreSessionBytes,""")
+    appendLine("""  "phone_fifo_drained": $phoneFifoDrained,""")
+    appendLine("""  "raw_packets_written": $rawPacketsWritten,""")
+    appendLine("""  "stream_stats_scope": "written_samples_by_source_and_segment",""")
+    appendLine("""  "clock_sync_estimates_scope": "provisional_fit_using_receive_time",""")
     if (pipelineMetrics != null) {
       appendLine("""  "pipeline_9_stage_metrics": {""")
+      appendLine("""    "scope": "session_writer_only",""")
+      appendLine("""    "stage_1_to_3_basis": "raw_rx_and_reassembled_records_written",""")
       appendLine("""    "stage_1_raw_socket_reads": ${pipelineMetrics.stage1RawSocketReads},""")
       appendLine("""    "stage_2_raw_bytes_received": ${pipelineMetrics.stage2RawBytesReceived},""")
       appendLine("""    "stage_3_reassembled_aacp_frames": ${pipelineMetrics.stage3ReassembledAacpFrames},""")
-      appendLine("""    "stage_4_remote_hid_input_reports": ${pipelineMetrics.stage4RemoteHidInputReports},""")
-      appendLine("""    "stage_5_valid_decoded_samples": ${pipelineMetrics.stage5ValidDecodedSamples},""")
-      appendLine("""    "stage_6_samples_dispatched": ${pipelineMetrics.stage6SamplesDispatched},""")
       appendLine("""    "stage_7_samples_accepted_by_recorder_queue": ${pipelineMetrics.stage7SamplesAcceptedByRecorderQueue},""")
       appendLine("""    "stage_8_samples_written_to_storage": ${pipelineMetrics.stage8SamplesWrittenToStorage},""")
-      appendLine("""    "stage_9_samples_delivered_to_ui": ${pipelineMetrics.stage9SamplesDeliveredToUi},""")
       appendLine("""    "recorder_queue_overflows": ${pipelineMetrics.recorderQueueOverflows},""")
-      appendLine("""    "ui_telemetry_drops": ${pipelineMetrics.uiTelemetryDrops},""")
-      appendLine("""    "parser_errors": ${pipelineMetrics.parserErrors},""")
-      appendLine("""    "duplicate_reports": ${pipelineMetrics.duplicateReports},""")
-      appendLine("""    "stale_events": ${pipelineMetrics.staleEvents},""")
-      appendLine("""    "reconnect_count": ${pipelineMetrics.reconnectCount},""")
       appendLine("""    "storage_bytes_written": ${pipelineMetrics.storageBytesWritten},""")
       appendLine("""    "recording_throughput_samples_per_sec": ${numOrNull(pipelineMetrics.recordingThroughputSamplesPerSec)},""")
       appendLine("""    "recording_throughput_bytes_per_sec": ${numOrNull(pipelineMetrics.recordingThroughputBytesPerSec)},""")
-      appendLine("""    "host_arrival_interval_ms": {"actual_hz": ${numOrNull(pipelineMetrics.hostArrivalIntervals.actualHz)}, "mean": ${numOrNull(pipelineMetrics.hostArrivalIntervals.meanMs)}, "median": ${numOrNull(pipelineMetrics.hostArrivalIntervals.medianMs)}, "p95": ${numOrNull(pipelineMetrics.hostArrivalIntervals.p95Ms)}, "p99": ${numOrNull(pipelineMetrics.hostArrivalIntervals.p99Ms)}, "max": ${numOrNull(pipelineMetrics.hostArrivalIntervals.maxMs)}},""")
-      appendLine("""    "device_timestamp_interval_ms": {"actual_hz": ${numOrNull(pipelineMetrics.deviceTimestampIntervals.actualHz)}, "mean": ${numOrNull(pipelineMetrics.deviceTimestampIntervals.meanMs)}, "median": ${numOrNull(pipelineMetrics.deviceTimestampIntervals.medianMs)}, "p95": ${numOrNull(pipelineMetrics.deviceTimestampIntervals.p95Ms)}, "p99": ${numOrNull(pipelineMetrics.deviceTimestampIntervals.p99Ms)}, "max": ${numOrNull(pipelineMetrics.deviceTimestampIntervals.maxMs)}},""")
-      val ca = pipelineMetrics.counterAnalysis
-      val histStr = ca.stepHistogram.entries.sortedBy { it.key }.joinToString(", ") { "\"${it.key}\": ${it.value}" }
-      appendLine("""    "empirical_counter_analysis": {"total_transitions": ${ca.totalTransitions}, "nominal_step_observed": ${ca.nominalStepObserved ?: "null"}, "discontinuity_count": ${ca.discontinuityCount}, "estimated_missing_samples": ${ca.estimatedMissingCounterSamples}, "wrap_count": ${ca.wrapCount}, "duplicate_counter_count": ${ca.duplicateCounterCount}, "step_histogram": {$histStr}},""")
       val ovList = pipelineMetrics.overflowBySource.values.toList()
       append("""    "overflow_by_source": [""")
       ovList.forEachIndexed { i, ov ->
@@ -276,17 +273,21 @@ object JsonSerializer {
     streamStats.forEachIndexed { idx, s ->
       appendLine("    {")
       appendLine("""      "stream_name": ${escape(s.streamName)},""")
+      appendLine("""      "sensor_id": ${s.sensorId?.let(::escape) ?: "null"},""")
+      appendLine("""      "connection_segment_id": ${s.connectionSegmentId ?: "null"},""")
+      appendLine("""      "segment_id": ${s.segmentId ?: "null"},""")
+      appendLine("""      "positive_timestamp_count": ${s.timestampCount ?: "null"},""")
+      appendLine("""      "timestamp_basis": ${s.timestampBasis?.let(::escape) ?: "null"},""")
       appendLine("""      "available": ${s.isAvailable},""")
       appendLine("""      "active": ${s.isActive},""")
       appendLine("""      "requested_hz": ${numOrNull(s.requestedHz)},""")
-      appendLine("""      "actual_hz": ${numOrNull(s.actualHz)},""")
+      appendLine("""      "actual_hz": ${s.actualHz.takeIf { it > 0.0 }?.let(::numOrNull) ?: "null"},""")
       appendLine("""      "sample_count": ${s.sampleCount},""")
       appendLine("""      "mean_interval_ms": ${numOrNull(s.meanIntervalMs)},""")
       appendLine("""      "median_interval_ms": ${numOrNull(s.medianIntervalMs)},""")
       appendLine("""      "p95_jitter_ms": ${numOrNull(s.p95JitterMs)},""")
       appendLine("""      "p99_jitter_ms": ${numOrNull(s.p99JitterMs)},""")
       appendLine("""      "max_interval_ms": ${numOrNull(s.maxIntervalMs)},""")
-      appendLine("""      "missing_estimate": ${s.missingEstimate},""")
       appendLine("""      "duplicate_count": ${s.duplicateCount},""")
       appendLine("""      "data_gap_count": ${s.dataGapCount},""")
       appendLine("""      "longest_gap_ms": ${numOrNull(s.longestGapMs)},""")

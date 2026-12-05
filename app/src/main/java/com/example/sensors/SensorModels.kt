@@ -275,7 +275,12 @@ data class StreamHealthStats(
   val longestGapMs: Double = 0.0,
   val packetErrors: Long = 0L,
   val uptimeMs: Long = 0L,
-  val lastSampleArrivalNs: Long = 0L
+  val lastSampleArrivalNs: Long = 0L,
+  val sensorId: String? = null,
+  val connectionSegmentId: Int? = null,
+  val segmentId: Int? = null,
+  val timestampCount: Long? = null,
+  val timestampBasis: String? = null
 )
 
 interface SensorSource {

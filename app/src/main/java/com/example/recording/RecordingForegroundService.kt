@@ -39,6 +39,8 @@ class RecordingForegroundService : Service() {
   companion object {
     const val CHANNEL_ID = "apex_ski_recording_channel"
     const val NOTIFICATION_ID = 4101
+    private const val ERROR_CHANNEL_ID = "apex_ski_recording_errors"
+    private const val ERROR_NOTIFICATION_ID = 4102
     const val ACTION_START = "com.example.action.START_RECORDING_SERVICE"
     const val ACTION_STOP = "com.example.action.STOP_RECORDING_SERVICE"
   }
@@ -60,7 +62,7 @@ class RecordingForegroundService : Service() {
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
     if (intent?.action == ACTION_STOP) {
       scope.launch {
-        app.sessionRecorder.stopSession()
+        app.sessionRecorder.stopSession().exceptionOrNull()?.let { notifyRecordingError() }
         stopSelf()
       }
       return START_NOT_STICKY
@@ -102,6 +104,11 @@ class RecordingForegroundService : Service() {
       while (isActive) {
         val state = app.sessionRecorder.state.value
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        if (state.recordingError != null) {
+          notifyRecordingError()
+          stopSelf()
+          break
+        }
         nm.notify(NOTIFICATION_ID, buildNotification(state))
 
         if (state.isRecording && ticks % 15 == 0) {
@@ -109,7 +116,7 @@ class RecordingForegroundService : Service() {
           app.sessionRecorder.recordClockAnchor(ClockAnchorReason.PERIODIC)
           app.sessionRecorder.recordBatteryHealth(sampleBatteryAndHealth(state))
         }
-        if (!state.isRecording && ticks > 2) {
+        if (!state.isRecording && !state.isFinalizing && ticks > 2) {
           stopSelf()
           break
         }
@@ -230,7 +237,26 @@ class RecordingForegroundService : Service() {
       }
       val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
       nm.createNotificationChannel(channel)
+      nm.createNotificationChannel(NotificationChannel(
+        ERROR_CHANNEL_ID, "Errori registrazione Apex Ski", NotificationManager.IMPORTANCE_DEFAULT
+      ))
     }
+  }
+
+  private fun notifyRecordingError() {
+    val openIntent = PendingIntent.getActivity(
+      this, 0, Intent(this, MainActivity::class.java),
+      PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+    )
+    val notification = NotificationCompat.Builder(this, ERROR_CHANNEL_ID)
+      .setSmallIcon(R.mipmap.ic_launcher)
+      .setContentTitle("Apex Ski · Registrazione interrotta")
+      .setContentText("Da fermo, controlla la sessione e lo spazio disponibile nell’app.")
+      .setContentIntent(openIntent)
+      .setAutoCancel(true)
+      .build()
+    val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+    nm.notify(ERROR_NOTIFICATION_ID, notification)
   }
 
   override fun onDestroy() {

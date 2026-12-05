@@ -3,17 +3,19 @@ package com.example.sensors
 import android.content.Context
 import android.hardware.Sensor
 import android.hardware.SensorEvent
-import android.hardware.SensorEventListener
+import android.hardware.SensorEventListener2
 import android.hardware.SensorManager
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.SystemClock
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
@@ -28,7 +30,7 @@ import java.util.concurrent.atomic.AtomicLong
  */
 class AndroidSensorSource(
   context: Context
-) : SensorSource, SensorEventListener {
+) : SensorSource, SensorEventListener2 {
 
   override val sourceId: String = "android_torso_imu"
   override val sourceType: SensorSourceType = SensorSourceType.ANDROID_TORSO_IMU
@@ -67,6 +69,8 @@ class AndroidSensorSource(
   private var sensorThread: HandlerThread? = null
   private var sensorHandler: Handler? = null
   private var startMonotonicNs: Long = 0L
+  private val flushLock = Any()
+  private var pendingFlush: Pair<MutableSet<Sensor>, CompletableDeferred<Unit>>? = null
 
   val targetSensorTypes = listOf(
     Sensor.TYPE_ACCELEROMETER,
@@ -170,22 +174,38 @@ class AndroidSensorSource(
       trackers[type] = RateTracker(AndroidSensorDescriptor.csvFileNameForType(type) ?: "sensor_$type", requestedHz.toDouble())
       activeSensors[type] = sensor
       perSensorIndex[type] = AtomicLong(0)
-      sensorManager.registerListener(this, sensor, requestedPeriodUs, maxLatencyUs, handler)
+      if (!sensorManager.registerListener(this, sensor, requestedPeriodUs, maxLatencyUs, handler)) {
+        activeSensors.remove(type)
+        trackers.remove(type)
+        perSensorIndex.remove(type)
+      }
     }
 
     _isRunning.value = true
     refreshInventory(config)
   }
 
-  fun flushHardwareFifo() {
-    if (_isRunning.value) {
-      runCatching { sensorManager.flush(this) }
+  suspend fun flushHardwareFifo(): Boolean {
+    val sensors = activeSensors.values.toMutableSet()
+    if (!_isRunning.value || sensors.isEmpty()) return true
+    val completed = CompletableDeferred<Unit>()
+    synchronized(flushLock) { pendingFlush = sensors to completed }
+    return try {
+      sensorManager.flush(this) && withTimeoutOrNull(1000L) { completed.await(); true } == true
+    } finally {
+      synchronized(flushLock) { pendingFlush = null }
+    }
+  }
+
+  override fun onFlushCompleted(sensor: Sensor) {
+    synchronized(flushLock) {
+      val (remaining, completed) = pendingFlush ?: return
+      if (remaining.remove(sensor) && remaining.isEmpty()) completed.complete(Unit)
     }
   }
 
   override suspend fun stop() {
     if (!_isRunning.value) return
-    flushHardwareFifo()
     runCatching { sensorManager.unregisterListener(this) }
     sensorThread?.quitSafely()
     sensorThread = null

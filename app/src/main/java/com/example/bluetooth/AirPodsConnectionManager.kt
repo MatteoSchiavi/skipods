@@ -138,6 +138,10 @@ class AirPodsConnectionManager(
   @Volatile var onStreamRequested: ((EarbudSide, String) -> Unit)? = null
   @Volatile var onStreamStopped: (() -> Unit)? = null
 
+  private val packetDispatchLock = Any()
+
+  internal fun <T> betweenPackets(action: () -> T): T = synchronized(packetDispatchLock, action)
+
   private val packetRing = ArrayDeque<PacketMonitorEntry>(300)
   private val packetRingLock = Any()
   private val logRing = ArrayDeque<String>(400)
@@ -168,28 +172,30 @@ class AirPodsConnectionManager(
 
     // Single synchronous sequential reader callback: preserves arrival order & reception-time identity
     transport.onPacketCallback = { pkt ->
-      onRawPacketForRecorder?.invoke(pkt)
+      betweenPackets {
+        onRawPacketForRecorder?.invoke(pkt)
 
-      if (!_rawPackets.tryEmit(pkt)) {
-        if (_operatingMode.value == OperatingMode.DEEP_DIAGNOSTICS) {
-          pipelineMetrics.uiTelemetryDrops.incrementAndGet()
-        }
-      }
-
-      if (_operatingMode.value == OperatingMode.DEEP_DIAGNOSTICS) {
-        recordPacketDiagnosticOnly(pkt)
-      }
-
-      if (pkt.direction == PacketDirection.RX) {
-        pipelineMetrics.stage1RawSocketReads.incrementAndGet()
-        pipelineMetrics.stage2RawBytesReceived.addAndGet(pkt.payload.size.toLong())
-
-        val dispatched = aapSession.handleIncomingChunk(pkt.payload, pkt.monotonicNs, pkt.packetIndex)
-        for (report in dispatched) {
-          pipelineMetrics.stage4RemoteHidInputReports.incrementAndGet()
-          onReportDispatched?.invoke(report)
-          if (!_dispatchedReports.tryEmit(report)) {
+        if (!_rawPackets.tryEmit(pkt)) {
+          if (_operatingMode.value == OperatingMode.DEEP_DIAGNOSTICS) {
             pipelineMetrics.uiTelemetryDrops.incrementAndGet()
+          }
+        }
+
+        if (_operatingMode.value == OperatingMode.DEEP_DIAGNOSTICS) {
+          recordPacketDiagnosticOnly(pkt)
+        }
+
+        if (pkt.direction == PacketDirection.RX) {
+          pipelineMetrics.stage1RawSocketReads.incrementAndGet()
+          pipelineMetrics.stage2RawBytesReceived.addAndGet(pkt.payload.size.toLong())
+
+          val dispatched = aapSession.handleIncomingChunk(pkt.payload, pkt.monotonicNs, pkt.packetIndex)
+          for (report in dispatched) {
+            pipelineMetrics.stage4RemoteHidInputReports.incrementAndGet()
+            onReportDispatched?.invoke(report)
+            if (!_dispatchedReports.tryEmit(report)) {
+              pipelineMetrics.uiTelemetryDrops.incrementAndGet()
+            }
           }
         }
       }
