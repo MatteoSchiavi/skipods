@@ -3,6 +3,7 @@ package com.example
 import android.app.Application
 import com.example.bluetooth.AirPodsConnectionManager
 import com.example.calibration.CalibrationEngine
+import com.example.diagnostics.UsbDiagnostics
 import com.example.recording.SessionRecorder
 import com.example.sensors.AndroidSensorSource
 import com.example.sensors.DualSensorCoordinator
@@ -40,6 +41,7 @@ class ApexSkiApplication : Application() {
 
   override fun onCreate() {
     super.onCreate()
+    UsbDiagnostics.start(filesDir, appScope)
     if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
       runCatching {
         org.lsposed.hiddenapibypass.HiddenApiBypass.addHiddenApiExemptions(
@@ -67,6 +69,20 @@ class ApexSkiApplication : Application() {
 
     appScope.launch {
       sessionRepository.scanAndRecoverInterruptedSessions()
+    }
+    if (BuildConfig.USB_DIAGNOSTICS) {
+      appScope.launch {
+        sessionRecorder.state.collect { state ->
+          UsbDiagnostics.record("recorder_state") { mapOf(
+            "session_id" to state.activeSessionId, "recording" to state.isRecording,
+            "paused" to state.isPaused, "finalizing" to state.isFinalizing,
+            "elapsed_ms" to state.durationMs, "phone_written" to state.phoneSamplesWritten,
+            "airpods_written" to state.airPodSamplesWritten, "raw_packets_written" to state.rawPacketsWritten,
+            "queue_depth" to state.queueDepth, "queue_overflows" to state.queueOverflows,
+            "available_bytes" to state.availableStorageBytes, "error" to state.recordingError
+          ) }
+        }
+      }
     }
   }
 }

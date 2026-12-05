@@ -9,6 +9,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.SystemClock
 import androidx.core.content.ContextCompat
+import com.example.diagnostics.UsbDiagnostics
 import com.example.protocol.AacpFrameReassembler
 import com.example.protocol.AapDiagnosticsSnapshot
 import com.example.protocol.AapProtocolConstants
@@ -113,6 +114,8 @@ class AirPodsConnectionManager(
   val aapSession = AapSession(deviceRegistry) { message ->
     if (_operatingMode.value == OperatingMode.DEEP_DIAGNOSTICS || !message.startsWith("InputReport")) {
       appendLog(message)
+    } else {
+      UsbDiagnostics.record("protocol") { mapOf("message" to message) }
     }
   }
   val aapDiagnostics: StateFlow<AapDiagnosticsSnapshot> = aapSession.diagnosticsSnapshot
@@ -168,13 +171,23 @@ class AirPodsConnectionManager(
 
     aapSession.onReassembledFrame = { frame ->
       pipelineMetrics.stage3ReassembledAacpFrames.incrementAndGet()
+      UsbDiagnostics.record("aacp_frame") { mapOf(
+        "first_packet" to frame.firstPacketIndex, "last_packet" to frame.lastPacketIndex,
+        "bytes" to frame.bytes.size, "fragmented" to frame.wasFragmented, "coalesced" to frame.wasCoalesced
+      ) }
       onReassembledFrameForRecorder?.invoke(frame)
     }
 
     // Single synchronous sequential reader callback: preserves arrival order & reception-time identity
     transport.onPacketCallback = { pkt ->
       betweenPackets {
-        if (pkt.segmentId != deviceRegistry.currentSegmentId()) return@betweenPackets
+        val currentSegment = pkt.segmentId == deviceRegistry.currentSegmentId()
+        UsbDiagnostics.record("bluetooth_packet") { mapOf(
+          "packet_index" to pkt.packetIndex, "direction" to pkt.direction.name,
+          "packet_monotonic_ns" to pkt.monotonicNs, "connection_segment" to pkt.segmentId,
+          "current_segment" to currentSegment, "payload_base64" to pkt.payload
+        ) }
+        if (!currentSegment) return@betweenPackets
         onRawPacketForRecorder?.invoke(pkt)
 
         if (!_rawPackets.tryEmit(pkt)) {
@@ -200,6 +213,17 @@ class AirPodsConnectionManager(
           }
           for (report in dispatched) {
             pipelineMetrics.stage4RemoteHidInputReports.incrementAndGet()
+            UsbDiagnostics.record("remote_hid_report") {
+              val sub = report.subPacket
+              mapOf(
+                "packet_index" to sub.rawPacketIndex, "sub_packet_index" to sub.subPacketIndex,
+                "kind" to sub.kind.name, "wire_device_id" to sub.deviceId, "status" to sub.statusByte,
+                "report_id" to sub.reportId, "generation" to sub.generationCounter,
+                "sensor_id" to report.sensorId, "side" to report.resolvedSide.name,
+                "identity_source" to report.identitySource.name, "connection_segment" to report.connectionSegmentId,
+                "sensor_segment" to report.sensorSegmentId, "device_timestamp_raw" to sub.deviceTimestampRaw
+              )
+            }
             onReportDispatched?.invoke(report)
             if (!_dispatchedReports.tryEmit(report)) {
               pipelineMetrics.uiTelemetryDrops.incrementAndGet()
@@ -211,6 +235,11 @@ class AirPodsConnectionManager(
 
     scope.launch {
       transportDiagnostics.collect { diagnostics ->
+        UsbDiagnostics.record("transport_state") { mapOf(
+          "state" to diagnostics.state.name, "blocker" to diagnostics.blocker.name,
+          "rx_mtu" to diagnostics.negotiatedRxMtu, "tx_mtu" to diagnostics.negotiatedTxMtu,
+          "error" to diagnostics.lastErrorMessage
+        ) }
         if (diagnostics.state == TransportConnectionState.ERROR && diagnostics.blocker == TransportBlocker.IO_ERROR &&
           autoReconnectEnabled && connectJob?.isActive != true) {
           reconnectTarget?.let(::scheduleReconnect)
@@ -223,7 +252,19 @@ class AirPodsConnectionManager(
       while (isActive) {
         transport.syncPacketCounts()
         aapSession.publishDiagnosticsSnapshot()
-        _pipelineSnapshot.value = pipelineMetrics.snapshot(SystemClock.elapsedRealtimeNanos())
+        val snapshot = pipelineMetrics.snapshot(SystemClock.elapsedRealtimeNanos())
+        _pipelineSnapshot.value = snapshot
+        UsbDiagnostics.record("pipeline") { mapOf(
+          "mode" to _operatingMode.value.name, "connection_segment" to deviceRegistry.currentSegmentId(),
+          "raw_reads" to snapshot.stage1RawSocketReads, "raw_bytes" to snapshot.stage2RawBytesReceived,
+          "frames" to snapshot.stage3ReassembledAacpFrames, "reports" to snapshot.stage4RemoteHidInputReports,
+          "decoded" to snapshot.stage5ValidDecodedSamples, "dispatched" to snapshot.stage6SamplesDispatched,
+          "accepted" to snapshot.stage7SamplesAcceptedByRecorderQueue, "written" to snapshot.stage8SamplesWrittenToStorage,
+          "recorder_overflows" to snapshot.recorderQueueOverflows, "parser_errors" to snapshot.parserErrors,
+          "duplicates" to snapshot.duplicateReports, "stale" to snapshot.staleEvents,
+          "reconnects" to snapshot.reconnectCount, "host_hz" to snapshot.hostArrivalIntervals.actualHz,
+          "device_hz" to snapshot.deviceTimestampIntervals.actualHz
+        ) }
         if (_operatingMode.value == OperatingMode.DEEP_DIAGNOSTICS) {
           synchronized(packetRingLock) {
             _packetMonitor.value = packetRing.toList()
@@ -858,7 +899,8 @@ class AirPodsConnectionManager(
   }
 
   fun appendLog(message: String) {
-    val line = "[${timeFormat.format(Date())}] [${SystemClock.elapsedRealtimeNanos()}] $message"
+    UsbDiagnostics.record("protocol") { mapOf("message" to message) }
+    val line = "[${synchronized(timeFormat) { timeFormat.format(Date()) }}] [${SystemClock.elapsedRealtimeNanos()}] $message"
     synchronized(logRingLock) {
       if (logRing.size >= 400) logRing.removeFirst()
       logRing.addLast(line)

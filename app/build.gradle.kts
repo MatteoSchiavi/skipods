@@ -18,6 +18,7 @@ android {
     targetSdk = 36
     versionCode = 3
     versionName = "2.4.0"
+    buildConfigField("boolean", "USB_DIAGNOSTICS", "false")
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -53,6 +54,13 @@ android {
       // Do not remove or modify this signingConfig assignment. It is necessary for Android apps in
       // AI Studio.
       signingConfig = signingConfigs.getByName("debugConfig")
+    }
+    create("diagnostic") {
+      initWith(getByName("debug"))
+      matchingFallbacks += "debug"
+      applicationIdSuffix = ".diagnostic"
+      versionNameSuffix = "-diag"
+      buildConfigField("boolean", "USB_DIAGNOSTICS", "true")
     }
   }
   compileOptions {

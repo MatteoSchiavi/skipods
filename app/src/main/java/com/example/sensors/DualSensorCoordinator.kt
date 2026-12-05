@@ -1,5 +1,7 @@
 package com.example.sensors
 
+import com.example.diagnostics.UsbDiagnostics
+
 import android.os.SystemClock
 import com.example.bluetooth.AirPodsConnectionManager
 import com.example.bluetooth.TransportConnectionState
@@ -319,6 +321,19 @@ class DualSensorCoordinator(
         val repeatedTimestamp = prev != null && prev.connectionSegmentId == connSegId && prev.segmentId == segId &&
           decoded.sensorTimestampNs != null && decoded.sensorTimestampNs > 0L &&
           decoded.sensorTimestampNs == prev.sensorTimestampNs && unchanged
+        UsbDiagnostics.record("fused_sample") { mapOf(
+          "session_id" to decoded.sessionId, "sensor_id" to decoded.sensorId, "side" to decoded.earbudSide.name,
+          "connection_segment" to decoded.connectionSegmentId, "sensor_segment" to decoded.segmentId,
+          "packet_index" to decoded.rawPacketIndex, "sub_packet_index" to decoded.subPacketIndex,
+          "sample_index" to decoded.sampleIndex, "sensor_timestamp_ns" to decoded.sensorTimestampNs,
+          "host_monotonic_ns" to decoded.hostMonotonicNs, "sample_counter" to decoded.sampleCounter,
+          "quality_flags" to decoded.qualityFlags, "counter_duplicate" to isCounterDup,
+          "repeated_timestamp" to repeatedTimestamp, "qw" to decoded.qw, "qx" to decoded.qx,
+          "qy" to decoded.qy, "qz" to decoded.qz,
+          "gyro_x" to decoded.gyroXDps, "gyro_y" to decoded.gyroYDps, "gyro_z" to decoded.gyroZDps,
+          "accel_x" to decoded.userAccelXG, "accel_y" to decoded.userAccelYG, "accel_z" to decoded.userAccelZG,
+          "gravity_x" to decoded.gravityXG, "gravity_y" to decoded.gravityYG, "gravity_z" to decoded.gravityZG
+        ) }
         if (repeatedTimestamp) return
         when (side) {
           EarbudSide.LEFT -> {
@@ -388,6 +403,7 @@ class DualSensorCoordinator(
         connectionManager.aapSession.recordInputReportOutcome(InputReportOutcome.PROPAGATED)
         metrics.stage6SamplesDispatched.incrementAndGet()
         connectionManager.observeMotion(arrivalNs)
+        logRawSample(raw)
         onRawForRecorder?.invoke(raw)
         if (_uiRawChannel.trySend(raw).isSuccess) {
           metrics.stage9SamplesDeliveredToUi.incrementAndGet()
@@ -437,6 +453,7 @@ class DualSensorCoordinator(
         connectionManager.aapSession.recordInputReportOutcome(InputReportOutcome.PROPAGATED)
         metrics.stage6SamplesDispatched.incrementAndGet()
         connectionManager.observeMotion(arrivalNs)
+        logRawSample(raw)
         onRawForRecorder?.invoke(raw)
         if (_uiRawChannel.trySend(raw).isSuccess) {
           metrics.stage9SamplesDeliveredToUi.incrementAndGet()
@@ -450,6 +467,20 @@ class DualSensorCoordinator(
         }
       }
     }
+  }
+
+  private fun logRawSample(sample: AirPodsRawSample) {
+    UsbDiagnostics.record("raw_sample") { mapOf(
+      "session_id" to sample.sessionId, "sensor_id" to sample.sensorId, "side" to sample.earbudSide.name,
+      "stream" to sample.streamKind, "connection_segment" to sample.connectionSegmentId,
+      "sensor_segment" to sample.segmentId, "packet_index" to sample.rawPacketIndex,
+      "sub_packet_index" to sample.subPacketIndex, "sample_index" to sample.sampleIndex,
+      "sensor_timestamp_raw" to sample.sensorTimestampRaw, "host_monotonic_ns" to sample.hostMonotonicNs,
+      "raw_x" to sample.rawX, "raw_y" to sample.rawY, "raw_z" to sample.rawZ,
+      "physical_x" to sample.physicalX, "physical_y" to sample.physicalY, "physical_z" to sample.physicalZ,
+      "units" to sample.units, "units_verified" to sample.unitsVerifiedFromDescriptor,
+      "layout" to sample.layoutSource, "status" to sample.statusFlags
+    ) }
   }
 
   private fun checkOverlappingIndependence(nowNs: Long) {

@@ -8,6 +8,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
 import com.example.ui.ApexSkiViewModel
+import com.example.diagnostics.UsbDiagnostics
 import com.example.ui.screens.MainAppShell
 import com.example.ui.theme.MyApplicationTheme
 
@@ -30,11 +31,13 @@ class MainActivity : ComponentActivity() {
 
   override fun onStart() {
     super.onStart()
+    UsbDiagnostics.record("activity_started")
     (application as ApexSkiApplication).isScreenInteractive.value = true
   }
 
   override fun onStop() {
     super.onStop()
+    UsbDiagnostics.record("activity_stopped")
     (application as ApexSkiApplication).isScreenInteractive.value = false
   }
 }

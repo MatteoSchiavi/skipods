@@ -10,6 +10,7 @@ import com.example.bluetooth.AirPodsConnectionManager
 import com.example.bluetooth.PacketDirection
 import com.example.bluetooth.TimestampedPacket
 import com.example.bluetooth.TransportConnectionState
+import com.example.diagnostics.UsbDiagnostics
 import com.example.calibration.CalibrationEngine
 import com.example.protocol.AacpFrameReassembler
 import com.example.protocol.EarbudSide
@@ -743,6 +744,11 @@ class SessionRecorder(
       File(dir, "writer_checkpoint.json").writeSessionText(
         "{\"monotonic_ns\":$now,\"utc_ms\":$utc,\"file_lengths\":{$lengths}}\n"
       )
+      UsbDiagnostics.record("writer_checkpoint") { mapOf(
+        "session_id" to dir.name, "checkpoint_monotonic_ns" to now,
+        "phone_samples" to phoneCount.get(), "airpods_samples" to airPodCount.get(),
+        "raw_packets" to packetCount.get(), "durable_bytes" to durableFiles.sumOf { it.length() }
+      ) }
       lastCheckpointMs = now / 1_000_000L
       lastFlushMs = lastCheckpointMs
     }
@@ -830,7 +836,14 @@ class SessionRecorder(
           sessionMetrics.stage3ReassembledAacpFrames.incrementAndGet()
           bytes
         }
-        is RecordItem.Marker -> eventsWriter.appendLineAndCount(JsonSerializer.eventToJsonLine(item.e))
+        is RecordItem.Marker -> {
+          val marker = item.e
+          UsbDiagnostics.record("session_marker") { mapOf(
+            "session_id" to dir.name, "marker" to marker.type.name, "notes" to marker.notes,
+            "marker_monotonic_ns" to marker.monotonicNs, "segment" to marker.segmentId
+          ) }
+          eventsWriter.appendLineAndCount(JsonSerializer.eventToJsonLine(marker))
+        }
         is RecordItem.Anchor -> {
           val a = item.a
           anchorsWriter.appendLineAndCount(

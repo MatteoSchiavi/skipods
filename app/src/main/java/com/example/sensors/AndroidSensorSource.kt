@@ -1,5 +1,7 @@
 package com.example.sensors
 
+import com.example.diagnostics.UsbDiagnostics
+
 import android.content.Context
 import android.hardware.Sensor
 import android.hardware.SensorEvent
@@ -169,12 +171,22 @@ class AndroidSensorSource(
     for (type in targetSensorTypes) {
       val requestedHz = AndroidSensorDescriptor.requestedHzForType(type, config)
       if (requestedHz <= 0) continue
-      val sensor = sensorManager.getDefaultSensor(type) ?: continue
+      val sensor = sensorManager.getDefaultSensor(type)
+      if (sensor == null) {
+        UsbDiagnostics.record("android_sensor_missing") { mapOf("sensor_type" to type, "requested_hz" to requestedHz) }
+        continue
+      }
       val requestedPeriodUs = (1_000_000 / requestedHz).coerceAtLeast(sensor.minDelay.coerceAtLeast(0))
       trackers[type] = RateTracker(AndroidSensorDescriptor.csvFileNameForType(type) ?: "sensor_$type", requestedHz.toDouble())
       activeSensors[type] = sensor
       perSensorIndex[type] = AtomicLong(0)
-      if (!sensorManager.registerListener(this, sensor, requestedPeriodUs, maxLatencyUs, handler)) {
+      val registered = sensorManager.registerListener(this, sensor, requestedPeriodUs, maxLatencyUs, handler)
+      UsbDiagnostics.record("android_sensor_registration") { mapOf(
+        "sensor_type" to type, "name" to sensor.name, "requested_hz" to requestedHz,
+        "registered" to registered, "batch_latency_us" to maxLatencyUs,
+        "fifo_max_events" to sensor.fifoMaxEventCount, "wake_up_sensor" to sensor.isWakeUpSensor
+      ) }
+      if (!registered) {
         activeSensors.remove(type)
         trackers.remove(type)
         perSensorIndex.remove(type)
