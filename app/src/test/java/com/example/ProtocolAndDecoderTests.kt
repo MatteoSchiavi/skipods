@@ -1,5 +1,7 @@
 package com.example
 
+import com.example.bluetooth.ImuRecovery
+import com.example.bluetooth.ImuStreamStatus
 import com.example.calibration.CalibrationEngine
 import com.example.calibration.CalibrationQuality
 import com.example.calibration.CalibrationTarget
@@ -19,6 +21,7 @@ import com.example.sensors.AccelerometerDecoder
 import com.example.sensors.AcquisitionPipelineMetrics
 import com.example.sensors.DeviceCounterTracker
 import com.example.sensors.FusedMotionDecoder
+import com.example.sensors.FusedSampleContinuity
 import com.example.sensors.MousePodsCaptureFixtures
 import com.example.sensors.StreamSourceState
 import com.example.synchronization.ClockAnchorManager
@@ -35,6 +38,78 @@ import java.nio.ByteOrder
 import kotlin.math.abs
 
 class ProtocolAndDecoderTests {
+
+  @Test
+  fun `IMU recovery waits for services and samples and retries once per outage`() {
+    val recovery = ImuRecovery()
+    val second = 1_000_000_000L
+    recovery.arm(1, second)
+    assertEquals(ImuStreamStatus.WAITING_FOR_SERVICE, recovery.status(second, false))
+    assertFalse(recovery.startRecovery(6 * second))
+    assertTrue(recovery.startRecovery(7 * second))
+    assertEquals(ImuStreamStatus.RECOVERING, recovery.status(8 * second, false))
+    assertFalse(recovery.startRecovery(13 * second))
+    assertEquals(ImuStreamStatus.UNAVAILABLE, recovery.status(13 * second, false))
+    assertTrue(recovery.startRecovery(14 * second, manual = true))
+    recovery.observe(1, 15 * second)
+    assertEquals(ImuStreamStatus.LIVE, recovery.status(16 * second, true))
+    assertFalse(recovery.startRecovery(16 * second, manual = true))
+    assertEquals(ImuStreamStatus.STALE, recovery.status(18 * second, true))
+    recovery.arm(2, 19 * second)
+    assertEquals(ImuStreamStatus.WAITING_FOR_SAMPLES, recovery.status(19 * second, true))
+    assertTrue(recovery.startRecovery(25 * second))
+  }
+
+  @Test
+  fun `initial primary notification retains matching descriptors but a real switch retires them`() {
+    val registry = RemoteHidDeviceRegistry()
+    val session = AapSession(registry) {}
+    val left = MousePodsCaptureFixtures.buildSampleDeviceConnectFrame(deviceId = 7, locationId = 2, serviceName = "devmotion6")
+    session.handleIncomingPacket(left, 1_000_000, 1)
+    val original = checkNotNull(registry.resolveActiveDevice(7))
+    val primaryLeft = AapProtocolConstants.OPCODE_PRIMARY_EARBUD_PREFIX + byteArrayOf(1, 0)
+    session.handleIncomingPacket(primaryLeft, 2_000_000, 2)
+    assertEquals(original, registry.resolveActiveDevice(7))
+    assertEquals(original.segmentId, registry.currentSensorSegmentId())
+    val primaryRight = AapProtocolConstants.OPCODE_PRIMARY_EARBUD_PREFIX + byteArrayOf(2, 0)
+    session.handleIncomingPacket(primaryRight, 3_000_000, 3)
+    assertNull(registry.resolveActiveDevice(7))
+    assertEquals(original.segmentId + 1, registry.currentSensorSegmentId())
+  }
+
+  @Test
+  fun `captured RTBuddy control frame is not counted as a malformed sensor report`() {
+    val session = AapSession(RemoteHidDeviceRegistry()) {}
+    val control = "040004001700000400002400060000044150000000200000414F50000020000042544D00002000004453503100200000"
+      .chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+    assertTrue(session.handleIncomingPacket(control, 1_000_000, 1).isEmpty())
+    assertEquals(0L, session.totalDecoderErrors)
+    val malformed = control.copyOf().apply { this[7] = 8 }
+    session.handleIncomingPacket(malformed, 2_000_000, 2)
+    session.reset()
+    session.handleIncomingPacket(malformed, 3_000_000, 3)
+    session.publishDiagnosticsSnapshot()
+    assertEquals(1L, session.decoderErrors.value)
+    assertEquals(2L, session.totalDecoderErrors)
+  }
+
+  @Test
+  fun `counting missing fused slots requires agreement and supports wraps and pauses`() {
+    val continuity = FusedSampleContinuity(100.0)
+    continuity.observe(10_000_000, 65_532)
+    continuity.observe(20_000_000, 65_534)
+    continuity.observe(50_000_000, 4)
+    continuity.observe(70_000_000, 6)
+    continuity.breakContinuity()
+    continuity.observe(120_000_000, 16)
+    assertEquals(1L, continuity.gapCount)
+    assertEquals(2L, continuity.missingSlots)
+    val slower = FusedSampleContinuity(50.0)
+    slower.observe(20_000_000, 4)
+    slower.observe(40_000_000, 8)
+    slower.observe(80_000_000, 16)
+    assertEquals(1L, slower.missingSlots)
+  }
 
   @Test
   fun `encodeHostConnect matches exact MousePods byte layout`() {

@@ -426,7 +426,7 @@ class ApexSkiViewModel(application: Application) : AndroidViewModel(application)
   fun stopAllStreams() {
     viewModelScope.launch {
       connectionManager.stopImuStream()
-      _statusBanner.value = "Sent stop (0us) SetReport to active AirPods services."
+      _statusBanner.value = connectionManager.experimentSummary.value
     }
   }
 
@@ -721,7 +721,8 @@ class ApexSkiViewModel(application: Application) : AndroidViewModel(application)
       val stage = connectionManager.diagnoseExactFailureStage()
       val bench = benchmarkResult.value
       val text = buildString {
-        appendLine("APEX SKI v2.3 — DIAGNOSTIC & PIPELINE BUNDLE")
+        appendLine("APEX SKI ${com.example.BuildConfig.VERSION_NAME} — DIAGNOSTIC & PIPELINE BUNDLE")
+        appendLine("IMU stream: ${connectionManager.imuStreamStatus.value}")
         appendLine("OperatingMode: ${operatingMode.value.name} | ConnSeg=${ad.connectionSegmentId} | SensorSeg=${ad.sensorSegmentId} | PrimarySwitches=${ad.primarySwitchCount}")
         appendLine("1. SOCKET & BUILD:")
         appendLine("   Android Build: ${td.androidBuildSummary.ifBlank { "${Build.MANUFACTURER} ${Build.MODEL} (Android ${Build.VERSION.RELEASE}, ${Build.DISPLAY})" }}")

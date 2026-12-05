@@ -6,6 +6,8 @@ import android.os.SystemClock
 import androidx.test.core.app.ApplicationProvider
 import com.example.bluetooth.AirPodsConnectionManager
 import com.example.calibration.CalibrationEngine
+import com.example.protocol.AapProtocolConstants
+import com.example.protocol.RemoteHidEncoder
 import com.example.recording.SessionMarkerType
 import com.example.recording.SessionRecorder
 import com.example.sensors.AndroidSensorSample
@@ -45,7 +47,13 @@ class SessionRecorderTest {
       ClockAnchorManager(utcClockMs = { 1_700_000_000_000L + SystemClock.elapsedRealtime() }), repository, export
     )
     val config = SamplingConfig()
-    val first = recorder.startSession("First", config).getOrThrow()
+    val malformed = RemoteHidEncoder.encodeAacpFrame(AapProtocolConstants.RTBUDDY_DESCRIPTOR_SENSOR, ByteArray(8))
+    connection.aapSession.handleIncomingPacket(malformed, 1, 1)
+    val first = recorder.startSession("First", config.copy(airPodsTargetHz = 50)).getOrThrow()
+    assertEquals(50, connection.requestedStreamHz)
+    connection.aapSession.handleIncomingPacket(malformed, 2, 2)
+    connection.aapSession.reset()
+    connection.aapSession.handleIncomingPacket(malformed, 3, 3)
     val oldSink = checkNotNull(phone.onSampleForRecorder)
     val now = SystemClock.elapsedRealtimeNanos()
     val sample = AndroidSensorSample(Sensor.TYPE_ACCELEROMETER, 3, now, now, floatArrayOf(0f, 0f, 9.81f))
@@ -63,6 +71,7 @@ class SessionRecorderTest {
     assertEquals(null, recorder.stopSession().getOrThrow())
 
     val second = recorder.startSession("Second", config).getOrThrow()
+    assertEquals(100, connection.requestedStreamHz)
     oldSink(sample, 2L)
     assertEquals(second, recorder.stopSession().getOrThrow())
     assertFalse(recorder.state.value.isRecording)
@@ -74,6 +83,8 @@ class SessionRecorderTest {
     assertEvents(secondDir, listOf("SESSION_START", "SESSION_END"))
     assertWrittenCount(firstDir, 1L)
     assertWrittenCount(secondDir, 0L)
+    assertDecoderErrors(firstDir, 2L)
+    assertDecoderErrors(secondDir, 0L)
   }
 
   private fun assertEvents(dir: File, types: List<String>) {
@@ -93,5 +104,10 @@ class SessionRecorderTest {
     assertEquals(expected, (metrics["stage_8_samples_written_to_storage"] as Number).toLong())
     val streams = report["streams"] as List<*>
     assertEquals(expected, streams.sumOf { ((it as Map<*, *>)["sample_count"] as Number).toLong() })
+  }
+
+  private fun assertDecoderErrors(dir: File, expected: Long) {
+    val report = checkNotNull(JsonSerializer.parseObject(File(dir, "quality_report.json").readText()))
+    assertEquals(expected, (report["decoder_errors"] as Number).toLong())
   }
 }

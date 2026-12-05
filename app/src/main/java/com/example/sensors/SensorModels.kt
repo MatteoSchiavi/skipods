@@ -280,7 +280,9 @@ data class StreamHealthStats(
   val connectionSegmentId: Int? = null,
   val segmentId: Int? = null,
   val timestampCount: Long? = null,
-  val timestampBasis: String? = null
+  val timestampBasis: String? = null,
+  val deviceCounterConfirmedGapCount: Long? = null,
+  val estimatedMissingSensorSlots: Long? = null
 )
 
 interface SensorSource {

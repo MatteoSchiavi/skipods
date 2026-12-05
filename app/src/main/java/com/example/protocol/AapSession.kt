@@ -58,6 +58,8 @@ class AapSession(
   private val setReportResponseCounter = AtomicLong(0)
   private val getReportResponseCounter = AtomicLong(0)
   private val decoderErrorCounter = AtomicLong(0)
+  private val lifetimeDecoderErrorCounter = AtomicLong(0)
+  val totalDecoderErrors: Long get() = lifetimeDecoderErrorCounter.get()
 
   @Volatile
   var operatingMode: OperatingMode = OperatingMode.DEEP_DIAGNOSTICS
@@ -330,13 +332,19 @@ class AapSession(
         else -> EarbudSide.UNKNOWN
       }
       if (detectedPrimary != EarbudSide.UNKNOWN && detectedPrimary != _primarySide.value) {
+        val previousPrimary = _primarySide.value
         _primarySide.value = detectedPrimary
         primarySwitchCounter.incrementAndGet()
         // CRITICAL IDENTITY FIX: Invalidate obsolete active DeviceConnect associations immediately
         // and advance sensor segment; wait for new DeviceConnect before classifying samples.
-        val newSensorSeg = registry.invalidateActiveForPrimarySwitch()
+        val active = registry.activeDevices.value
+        val confirmedInitialRole = previousPrimary == EarbudSide.UNKNOWN && active.isNotEmpty() &&
+          active.all { it.side == detectedPrimary }
+        val newSensorSeg = if (confirmedInitialRole) registry.currentSensorSegmentId()
+                         else registry.invalidateActiveForPrimarySwitch()
         val connSeg = registry.currentSegmentId()
-        onLog("AAP primary earbud switched -> ${detectedPrimary.label} (connSeg=$connSeg, sensorSeg=$newSensorSeg; active associations invalidated awaiting DeviceConnect)")
+        val action = if (confirmedInitialRole) "matching active associations retained" else "awaiting fresh DeviceConnect"
+        onLog("AAP primary earbud -> ${detectedPrimary.label} (connSeg=$connSeg, sensorSeg=$newSensorSeg; $action)")
         onPrimarySideChanged?.invoke(detectedPrimary, connSeg, newSensorSeg)
         publishDiagnosticsSnapshot()
       }
@@ -345,6 +353,9 @@ class AapSession(
 
     // RemoteHID frame: 04 00 04 00 17 00 ...
     if (RemoteHidDecoder.isRemoteHidAacpFrame(packet)) {
+      val descriptor = ByteBuffer.wrap(packet, 6, 4).order(ByteOrder.LITTLE_ENDIAN).int
+      // The captured 0x400 channel has a different layout. Its bytes are still recorded.
+      if (descriptor == AapProtocolConstants.RTBUDDY_DESCRIPTOR_NON_SENSOR) return emptyList()
       return when (val decoded = RemoteHidDecoder.decodeAacpFrame(packet, rawPacketIndex = rawPacketIndex)) {
         is RemoteHidDecodeResult.Success -> {
           val out = ArrayList<DispatchedRemoteHidReport>(decoded.subPackets.size)
@@ -483,6 +494,7 @@ class AapSession(
         }
 
         is RemoteHidDecodeResult.Malformed -> {
+          lifetimeDecoderErrorCounter.incrementAndGet()
           val errs = decoderErrorCounter.incrementAndGet()
           rejectedInputReports.incrementAndGet()
           val errMsg = "pkt=#$rawPacketIndex: ${decoded.reason} (rawLen=${decoded.rawLength})"

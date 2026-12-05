@@ -13,7 +13,8 @@ data class SyncEstimate(
   val driftPpm: Double,
   val residualJitterMs: Double,
   val rolloverOrResetCount: Long,
-  val isEstimated: Boolean
+  val isEstimated: Boolean,
+  val observationSpanMs: Double = 0.0
 )
 
 /**
@@ -116,7 +117,8 @@ class ClockDriftEstimator(
       driftPpm = driftPpm,
       residualJitterMs = rmsJitterMs,
       rolloverOrResetCount = resetCount,
-      isEstimated = n >= 10L && usable
+      isEstimated = n >= 10L && usable,
+      observationSpanMs = (lastSensorTs - t0Sensor) / 1_000_000.0
     )
   }
 }

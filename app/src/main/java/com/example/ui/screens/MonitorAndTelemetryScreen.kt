@@ -495,8 +495,14 @@ private fun BootMonitorCard(
         color = MistGray
       )
     } else {
+      if (!stats.isActive) {
+        Text("Ultimo campione ricevuto", style = MaterialTheme.typography.labelSmall, color = MistGray)
+      }
       Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        MetricCell("Actual Hz", String.format(Locale.US, "%.1f Hz", stats.actualHz), Modifier.weight(1f), GlacierCyan)
+        MetricCell(
+          "Actual Hz", if (stats.isActive) String.format(Locale.US, "%.1f Hz", stats.actualHz) else "--",
+          Modifier.weight(1f), GlacierCyan
+        )
         MetricCell("Historical", "${stats.sampleCount}", Modifier.weight(1f))
         MetricCell("Gaps", "${stats.dataGapCount}", Modifier.weight(1f))
       }

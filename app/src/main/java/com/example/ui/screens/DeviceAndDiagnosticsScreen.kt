@@ -35,6 +35,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.bluetooth.TransportBlocker
 import com.example.bluetooth.TransportConnectionState
+import com.example.bluetooth.ImuStreamStatus
 import com.example.protocol.AapProtocolConstants
 import com.example.protocol.ExactDiagnosticStage
 import com.example.sensors.OperatingMode
@@ -62,6 +63,7 @@ fun DeviceAndDiagnosticsScreen(
   val paired by viewModel.pairedDevices.collectAsStateWithLifecycle()
   val selected by viewModel.selectedDevice.collectAsStateWithLifecycle()
   val diag by viewModel.transportDiagnostics.collectAsStateWithLifecycle()
+  val imuStatus by viewModel.connectionManager.imuStreamStatus.collectAsStateWithLifecycle()
   val aapState by viewModel.aapState.collectAsStateWithLifecycle()
   val aapDiag by viewModel.aapDiagnostics.collectAsStateWithLifecycle()
   val battery by viewModel.batteryNotification.collectAsStateWithLifecycle()
@@ -88,7 +90,7 @@ fun DeviceAndDiagnosticsScreen(
   val rightStats by viewModel.rightStats.collectAsStateWithLifecycle()
   val unknownStats by viewModel.unknownStats.collectAsStateWithLifecycle()
 
-  val exactStage = remember(diag, aapState, aapDiag, activeDevices) {
+  val exactStage = remember(diag, aapState, aapDiag, activeDevices, imuStatus) {
     viewModel.diagnoseExactStage()
   }
 
@@ -154,7 +156,7 @@ fun DeviceAndDiagnosticsScreen(
                   TransportConnectionState.CONNECTING -> SignalAmber
                   else -> MistGray
                 }
-                StatusPill(diag.state.name, pillColor)
+                StatusPill("Bluetooth ${diag.state.name}", pillColor)
               }
 
               FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -181,6 +183,11 @@ fun DeviceAndDiagnosticsScreen(
               }
 
               Text(
+                "IMU • ${imuStatus.label}",
+                style = MaterialTheme.typography.bodyMedium,
+                color = if (imuStatus == ImuStreamStatus.LIVE) AlpineMint else SignalAmber
+              )
+              Text(
                 "Socket: ${diag.socketTypeLabel} | PSM 0x${diag.psm.toString(16)} | API: ${diag.apiMethodUsed}",
                 style = MaterialTheme.typography.labelSmall,
                 color = GlacierCyan
@@ -191,7 +198,7 @@ fun DeviceAndDiagnosticsScreen(
                 color = when (exactStage) {
                   ExactDiagnosticStage.STREAMING_LIVE -> AlpineMint
                   ExactDiagnosticStage.SOCKET_BLOCKED, ExactDiagnosticStage.MTU_INSUFFICIENT,
-                  ExactDiagnosticStage.MTU_LIMITED_SERVICES, ExactDiagnosticStage.INPUT_REPORTS_REJECTED -> BlockerCoral
+                  ExactDiagnosticStage.MOTION_SERVICE_ABSENT, ExactDiagnosticStage.INPUT_REPORTS_REJECTED -> BlockerCoral
                   else -> SignalAmber
                 }
               )
@@ -215,7 +222,9 @@ fun DeviceAndDiagnosticsScreen(
               Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(
                   onClick = { viewModel.connectionManager.connectAndRunM0Diagnostic() },
-                  enabled = selected != null,
+                  enabled = selected != null && diag.state != TransportConnectionState.CONNECTING &&
+                    (diag.state != TransportConnectionState.CONNECTED ||
+                      !viewModel.connectionManager.isCurrentBluetoothTarget(selected)),
                   modifier = Modifier.testTag("run_m0_diagnostic_button")
                 ) { Text("Connect L2CAP") }
                 OutlinedButton(
@@ -234,11 +243,14 @@ fun DeviceAndDiagnosticsScreen(
         item {
           Column(modifier = Modifier.widthIn(max = 680.dp)) {
             InstrumentCard {
-              Text("Hardware Test Lab (v2.3)", style = MaterialTheme.typography.titleMedium)
+              Text("Hardware Test Lab", style = MaterialTheme.typography.titleMedium)
               FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
               ) {
+                if (imuStatus == ImuStreamStatus.UNAVAILABLE) {
+                  OutlinedButton(onClick = { viewModel.connectionManager.retryImuStream() }) { Text("Riprova IMU") }
+                }
                 Button(
                   onClick = { viewModel.startFusedMotion(100) },
                   enabled = diag.state == TransportConnectionState.CONNECTED,

@@ -21,6 +21,8 @@ import java.util.concurrent.atomic.AtomicLong
 internal object UsbDiagnostics {
   private const val TAG = "SkipodsUsb"
   private const val FLUSH_MS = 250L
+  private const val STORAGE_CHECK_MS = 5_000L
+  private const val RECORDING_STORAGE_RESERVE = 512L * 1024 * 1024
 
   private data class Event(
     val type: String,
@@ -63,6 +65,7 @@ internal object UsbDiagnostics {
           )))
           writer.flush()
           var nextFlushMs = SystemClock.elapsedRealtime() + FLUSH_MS
+          var nextStorageCheckMs = SystemClock.elapsedRealtime()
           while (true) {
             val available = input.tryReceive().getOrNull()
                 ?: withTimeoutOrNull(FLUSH_MS) { input.receive() }
@@ -73,6 +76,15 @@ internal object UsbDiagnostics {
               if (lost != 0L) write(event("journal_drop", mapOf("count" to lost)))
               writer.flush()
               nextFlushMs = now + FLUSH_MS
+            }
+            if (now >= nextStorageCheckMs) {
+              val freeBytes = filesDir.usableSpace
+              if (freeBytes in 1 until RECORDING_STORAGE_RESERVE) {
+                write(event("journal_stopped_low_storage", mapOf("available_bytes" to freeBytes)))
+                Log.w(TAG, "USB diagnostic journal stopped to reserve space for recording")
+                break
+              }
+              nextStorageCheckMs = now + STORAGE_CHECK_MS
             }
           }
         }

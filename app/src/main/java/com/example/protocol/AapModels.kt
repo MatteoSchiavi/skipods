@@ -67,6 +67,7 @@ object AapProtocolConstants {
   const val AIRPODS_3_PRODUCT_ID: Int = 0x2013
 
   const val RTBUDDY_DESCRIPTOR_SENSOR: Int = 0x00000800
+  const val RTBUDDY_DESCRIPTOR_NON_SENSOR: Int = 0x00000400
   const val RTBUDDY_DESCRIPTOR_SENSORDATA_WX: Int = 0x00100000
 
   val AAP_HEADER = byteArrayOf(0x04, 0x00, 0x04, 0x00)
@@ -241,12 +242,13 @@ enum class ExactDiagnosticStage(val label: String) {
   MTU_INSUFFICIENT("L2CAP RX MTU < 2582 bytes (only small RemoteHID services expected)"),
   AACP_INIT_PENDING("AACP Handshake / Features / Notifications / HostConnect in progress"),
   AWAITING_DEVICE_CONNECT("HostConnect sent; awaiting DeviceConnect announcements"),
-  MTU_LIMITED_SERVICES("Only non-motion services received (likely MTU/672B limitation; devmotion6 absent)"),
+  MOTION_SERVICE_ABSENT("Only non-motion services received; devmotion6 absent"),
   DEVMOTION6_ABSENT_RAW_ONLY("devmotion6 absent; raw accel/gyro services present"),
   SET_REPORT_PENDING("devmotion6 announced; SetReport 10000us pending/failed"),
   NO_INPUT_REPORTS("SetReport sent; 0 RemoteHID InputReports received"),
   INPUT_REPORTS_REJECTED("InputReports received but rejected/malformed by decoder"),
   DECODED_VALUES_UNCHANGED("InputReports decoded but motion values are unchanged/stationary"),
+  STREAM_STALE("No recent fused motion samples"),
   STREAMING_LIVE("Motion data decoded and propagating to UI")
 }
 

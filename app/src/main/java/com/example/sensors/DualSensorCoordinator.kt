@@ -117,6 +117,9 @@ class DualSensorCoordinator(
   private val unknownTracker = CircularIntervalTracker(512, 10.0)
   private val rawAccelTracker = CircularIntervalTracker(512, 10.0)
   private val rawGyroTracker = CircularIntervalTracker(512, 10.0)
+  private val liveFusedStates = setOf(
+    StreamSourceState.STREAM_ACTIVE, StreamSourceState.DUAL_CANDIDATE, StreamSourceState.DUAL_VERIFIED
+  )
 
   @Volatile private var lastLeftArrivalNs = 0L
   @Volatile private var lastRightArrivalNs = 0L
@@ -335,6 +338,7 @@ class DualSensorCoordinator(
           "gravity_x" to decoded.gravityXG, "gravity_y" to decoded.gravityYG, "gravity_z" to decoded.gravityZG
         ) }
         if (repeatedTimestamp) return
+        connectionManager.observeFusedStream(decoded)
         when (side) {
           EarbudSide.LEFT -> {
             latestLeftForUi = decoded
@@ -535,7 +539,7 @@ class DualSensorCoordinator(
       leftActive -> StreamSourceState.STREAM_ACTIVE
       leftCurrent && lastLeftArrivalNs > 0L -> StreamSourceState.STREAM_STALE
       requestedLeftInSeg == curSeg -> StreamSourceState.STREAM_REQUESTED
-      activeDevices.any { it.side == EarbudSide.LEFT } -> StreamSourceState.DISCOVERED
+      activeDevices.any { it.side == EarbudSide.LEFT && it.isDevmotion6 } -> StreamSourceState.DISCOVERED
       else -> StreamSourceState.UNAVAILABLE
     }
 
@@ -545,7 +549,7 @@ class DualSensorCoordinator(
       rightActive -> StreamSourceState.STREAM_ACTIVE
       rightCurrent && lastRightArrivalNs > 0L -> StreamSourceState.STREAM_STALE
       requestedRightInSeg == curSeg -> StreamSourceState.STREAM_REQUESTED
-      activeDevices.any { it.side == EarbudSide.RIGHT } -> StreamSourceState.DISCOVERED
+      activeDevices.any { it.side == EarbudSide.RIGHT && it.isDevmotion6 } -> StreamSourceState.DISCOVERED
       else -> StreamSourceState.UNAVAILABLE
     }
 
@@ -570,6 +574,8 @@ class DualSensorCoordinator(
   private fun publishStatsAndLatestUi(nowNs: Long) {
     val activeDevs = connectionManager.deviceRegistry.activeDevices.value
     val timeoutNs = _freshnessTimeoutMs.value * 1_000_000L
+    val leftStatus = _leftStatus.value
+    val rightStatus = _rightStatus.value
     val up = if (connectionManager.pipelineMetrics.startMonotonicNs > 0L) {
       (nowNs - connectionManager.pipelineMetrics.startMonotonicNs) / 1_000_000L
     } else 0L
@@ -583,22 +589,22 @@ class DualSensorCoordinator(
     _leftStats.value = leftTracker.snapshotHealth(
       streamName = "imu_left_fused",
       requestedHz = connectionManager.requestedStreamHz.toDouble(),
-      isAvailable = activeDevs.any { it.side == EarbudSide.LEFT },
-      isActive = lastLeftArrivalNs > 0L && (nowNs - lastLeftArrivalNs) <= timeoutNs,
+      isAvailable = activeDevs.any { it.side == EarbudSide.LEFT && it.isDevmotion6 },
+      isActive = leftStatus in liveFusedStates,
       uptimeMs = up
     )
     _rightStats.value = rightTracker.snapshotHealth(
       streamName = "imu_right_fused",
       requestedHz = connectionManager.requestedStreamHz.toDouble(),
-      isAvailable = activeDevs.any { it.side == EarbudSide.RIGHT },
-      isActive = lastRightArrivalNs > 0L && (nowNs - lastRightArrivalNs) <= timeoutNs,
+      isAvailable = activeDevs.any { it.side == EarbudSide.RIGHT && it.isDevmotion6 },
+      isActive = rightStatus in liveFusedStates,
       uptimeMs = up
     )
     _unknownStats.value = unknownTracker.snapshotHealth(
       streamName = "imu_unknown_fused",
       requestedHz = connectionManager.requestedStreamHz.toDouble(),
       isAvailable = unknownHistoricalCount.get() > 0L,
-      isActive = lastUnknownArrivalNs > 0L && (nowNs - lastUnknownArrivalNs) <= timeoutNs,
+      isActive = _unknownStatus.value == StreamSourceState.IDENTITY_UNKNOWN,
       uptimeMs = up
     )
     _rawAccelStats.value = rawAccelTracker.snapshotHealth(
@@ -640,8 +646,8 @@ class DualSensorCoordinator(
     val l = _leftStatus.value
     val r = _rightStatus.value
     val u = _unknownStatus.value
-    val hasLeft = l == StreamSourceState.STREAM_ACTIVE || l == StreamSourceState.DUAL_CANDIDATE || l == StreamSourceState.DUAL_VERIFIED
-    val hasRight = r == StreamSourceState.STREAM_ACTIVE || r == StreamSourceState.DUAL_CANDIDATE || r == StreamSourceState.DUAL_VERIFIED
+    val hasLeft = l in liveFusedStates
+    val hasRight = r in liveFusedStates
     val hasUnknown = u == StreamSourceState.IDENTITY_UNKNOWN
     return when {
       hasLeft && hasRight && dualPhysicalVerified -> DualAcquisitionMode.PHONE_PLUS_DUAL
