@@ -41,7 +41,7 @@ class ApexSkiApplication : Application() {
 
   override fun onCreate() {
     super.onCreate()
-    UsbDiagnostics.start(filesDir, appScope)
+    if (BuildConfig.USB_DIAGNOSTICS) UsbDiagnostics.start(filesDir, appScope)
     if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
       runCatching {
         org.lsposed.hiddenapibypass.HiddenApiBypass.addHiddenApiExemptions(

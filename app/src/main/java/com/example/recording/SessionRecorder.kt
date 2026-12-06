@@ -187,6 +187,7 @@ class SessionRecorder(
 
   private var activeDir: File? = null
   private var activeMeta: SessionMetadata? = null
+  private var activeDiagnostics: UsbDiagnostics.SessionCapture? = null
   private var startMonotonicNs: Long = 0L
 
   private val driftEstimators = mutableMapOf<WrittenStreamKey, ClockDriftEstimator>()
@@ -290,9 +291,22 @@ class SessionRecorder(
       val writerReady = CompletableDeferred<Unit>()
       startWriterLoop(dir, ch, samplingConfig, writerReady)
       writerReady.await()
+      activeDiagnostics = UsbDiagnostics.beginSession(dir)
 
       connectionManager.betweenPackets {
         synchronized(ingressLock) {
+          UsbDiagnostics.record("session_source_snapshot") {
+            val transport = connectionManager.transportDiagnostics.value
+            mapOf(
+              "session_id" to sessionId, "operating_mode" to opMode.name,
+              "transport_state" to transport.state.name, "rx_mtu" to transport.negotiatedRxMtu,
+              "tx_mtu" to transport.negotiatedTxMtu, "imu" to connectionManager.imuStreamStatus.value.name,
+              "primary" to connectionManager.aapSession.primarySide.value.name,
+              "connection_segment" to connectionManager.deviceRegistry.currentSegmentId(),
+              "sensor_segment" to connectionManager.deviceRegistry.currentSensorSegmentId(),
+              "airpods_target_hz" to samplingConfig.airPodsTargetHz
+            )
+          }
           decoderErrorsAtStart = connectionManager.aapSession.totalDecoderErrors
           queue = ch
           enqueueControlOrRaw(RecordItem.Anchor(anchor), "clock_anchor", null, null)
@@ -517,6 +531,8 @@ class SessionRecorder(
       ch?.close()
       writerJob?.await()
       tickerJob?.cancelAndJoin()
+      UsbDiagnostics.finishSession(dir, activeDiagnostics)
+      activeDiagnostics = null
       coordinator.verifiedDualSegment()?.let { verifiedDualSegments.add(it) }
 
       connectionManager.publishCoherentUiSnapshots()
@@ -635,7 +651,10 @@ class SessionRecorder(
       writerJob?.cancelAndJoin()
       runCatching { coordinator.androidSensorSource.stop() }
       val dir = activeDir
-      if (dir != null) runCatching { sessionRepository.markInterrupted(dir) }
+      if (dir != null) {
+        activeDiagnostics?.let { UsbDiagnostics.finishSession(dir, it, interrupted = true) }
+        runCatching { sessionRepository.markInterrupted(dir) }
+      }
     }
     tickerJob?.cancelAndJoin()
     closingQueue = null
@@ -643,6 +662,7 @@ class SessionRecorder(
     tickerJob = null
     activeDir = null
     activeMeta = null
+    activeDiagnostics = null
     _state.value = RecorderLiveState(recordingError = error?.message ?: error?.javaClass?.simpleName)
     sessionRepository.refreshSessions()
   }

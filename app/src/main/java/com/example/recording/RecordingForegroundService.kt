@@ -20,6 +20,7 @@ import androidx.core.app.ServiceCompat
 import com.example.ApexSkiApplication
 import com.example.MainActivity
 import com.example.R
+import com.example.diagnostics.UsbDiagnostics
 import com.example.protocol.EarbudSide
 import com.example.synchronization.ClockAnchorReason
 import kotlinx.coroutines.CoroutineScope
@@ -113,8 +114,10 @@ class RecordingForegroundService : Service() {
       var lastHeartbeat = SystemClock.elapsedRealtime()
       var resumedAt = lastHeartbeat
       var wasPaused = false
+      var previousInteractive: Boolean? = null
       var lastIssue: String? = null
       val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+      val power = getSystemService(Context.POWER_SERVICE) as PowerManager
       while (isActive) {
         val state = app.sessionRecorder.state.value
         if (state.recordingError != null) {
@@ -139,6 +142,20 @@ class RecordingForegroundService : Service() {
             wasPaused = false
           }
           val health = sampleBatteryAndHealth(state)
+          val interactive = power.isInteractive
+          if (interactive != previousInteractive || ticks % 15 == 0) {
+            UsbDiagnostics.record("device_power") {
+              mapOf(
+                "session_id" to state.activeSessionId, "screen_interactive" to interactive,
+                "power_save_mode" to power.isPowerSaveMode, "device_idle" to power.isDeviceIdleMode,
+                "battery_percent" to health.phoneBatteryPercent, "charging_state" to health.phoneChargingState,
+                "phone_temperature_c" to health.phoneBatteryTempC,
+                "airpod_left_percent" to health.airPodLeftBatteryPercent,
+                "airpod_right_percent" to health.airPodRightBatteryPercent
+              )
+            }
+            previousInteractive = interactive
+          }
           if (ticks % 15 == 0) {
             app.sessionRecorder.recordClockAnchor(ClockAnchorReason.PERIODIC)
             app.sessionRecorder.recordBatteryHealth(health)
@@ -231,12 +248,20 @@ class RecordingForegroundService : Service() {
   private fun registerSystemReceivers() {
     val receiver = object : BroadcastReceiver() {
       override fun onReceive(context: Context?, intent: Intent?) {
-        when (intent?.action) {
+        when (val action = intent?.action) {
           Intent.ACTION_TIME_CHANGED, Intent.ACTION_TIMEZONE_CHANGED -> {
             app.sessionRecorder.recordClockAnchor(ClockAnchorReason.CLOCK_CHANGE)
           }
-          Intent.ACTION_SCREEN_OFF -> app.isScreenInteractive.value = false
-          Intent.ACTION_SCREEN_ON -> app.isScreenInteractive.value = true
+          Intent.ACTION_SCREEN_OFF, Intent.ACTION_SCREEN_ON -> {
+            val interactive = action == Intent.ACTION_SCREEN_ON
+            app.isScreenInteractive.value = interactive
+            UsbDiagnostics.record("screen_state") { mapOf("interactive" to interactive) }
+          }
+          Intent.ACTION_POWER_CONNECTED, Intent.ACTION_POWER_DISCONNECTED -> {
+            UsbDiagnostics.record("power_source_changed") {
+              mapOf("external_power_connected" to (action == Intent.ACTION_POWER_CONNECTED))
+            }
+          }
         }
       }
     }
@@ -245,6 +270,8 @@ class RecordingForegroundService : Service() {
       addAction(Intent.ACTION_TIMEZONE_CHANGED)
       addAction(Intent.ACTION_SCREEN_OFF)
       addAction(Intent.ACTION_SCREEN_ON)
+      addAction(Intent.ACTION_POWER_CONNECTED)
+      addAction(Intent.ACTION_POWER_DISCONNECTED)
     }
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
       registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)

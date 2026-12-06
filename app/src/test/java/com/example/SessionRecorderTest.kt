@@ -6,6 +6,7 @@ import android.os.SystemClock
 import androidx.test.core.app.ApplicationProvider
 import com.example.bluetooth.AirPodsConnectionManager
 import com.example.calibration.CalibrationEngine
+import com.example.diagnostics.UsbDiagnostics
 import com.example.protocol.AapProtocolConstants
 import com.example.protocol.RemoteHidEncoder
 import com.example.recording.SessionMarkerType
@@ -20,6 +21,11 @@ import com.example.storage.ExportManager
 import com.example.storage.JsonSerializer
 import com.example.storage.SessionRepository
 import com.example.synchronization.ClockAnchorManager
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -31,11 +37,55 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import java.io.File
+import java.util.zip.ZipFile
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], application = Application::class)
 class SessionRecorderTest {
   @get:Rule val folder = TemporaryFolder()
+
+  @Test
+  fun `diagnostic session seals its advanced journal and includes it in the offline export`() = runBlocking {
+    val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    UsbDiagnostics.start(folder.root, scope)
+    try {
+      val context = ApplicationProvider.getApplicationContext<Application>()
+      val connection = AirPodsConnectionManager(context)
+      val phone = AndroidSensorSource(context)
+      val export = ExportManager(folder.root)
+      val repository = SessionRepository(folder.root, export)
+      val recorder = SessionRecorder(
+        context, DualSensorCoordinator(connection, phone), connection, CalibrationEngine(),
+        ClockAnchorManager(), repository, export
+      )
+
+      UsbDiagnostics.record("outside_before")
+      val id = recorder.startSession("Offline diagnostics", SamplingConfig()).getOrThrow()
+      UsbDiagnostics.record("test_telemetry") { mapOf("side" to "LEFT") }
+      recorder.stopSession().getOrThrow()
+      UsbDiagnostics.record("outside_after")
+
+      val dir = File(repository.sessionsRoot, id)
+      val journal = File(dir, UsbDiagnostics.SESSION_FILE).readLines().map { checkNotNull(JsonSerializer.parseObject(it)) }
+      val kinds = journal.map { it["type"] }
+      assertEquals("session_diagnostics_started", kinds.first())
+      assertEquals("session_diagnostics_ended", kinds.last())
+      assertTrue("session_source_snapshot" in kinds)
+      assertEquals(2, kinds.count { it == "session_marker" })
+      assertTrue("test_telemetry" in kinds)
+      assertFalse("outside_before" in kinds || "outside_after" in kinds)
+      val status = checkNotNull(JsonSerializer.parseObject(File(dir, UsbDiagnostics.SESSION_STATUS_FILE).readText()))
+      assertEquals("complete", status["status"])
+      assertEquals(journal.size.toLong(), (status["events"] as Number).toLong())
+      val zip = repository.exportSession(id, includeCsv = false).getOrThrow()
+      ZipFile(zip).use {
+        assertTrue(it.getEntry("$id/${UsbDiagnostics.SESSION_FILE}") != null)
+        assertTrue(it.getEntry("$id/${UsbDiagnostics.SESSION_STATUS_FILE}") != null)
+      }
+    } finally {
+      scope.coroutineContext[Job]?.cancelAndJoin()
+    }
+  }
 
   @Test
   fun `recorded handoff preserves both sides without classifying them as simultaneous`() = runBlocking {

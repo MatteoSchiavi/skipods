@@ -274,6 +274,9 @@ class ExportManager(
          - Raw CSV files preserve original sensor coordinate frames; calibration transforms are stored separately in calibration_*.json.
       4. Integrity:
          - Verify SHA-256 checksums in manifest.json before Python post-processing.
+      5. Diagnostic builds:
+         - diagnostics.ndjson contains the app telemetry captured during this session.
+         - diagnostics_status.json reports whether the journal was sealed and any diagnostic drops.
       """.trimIndent()
     )
   }

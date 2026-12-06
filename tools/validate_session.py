@@ -9,6 +9,7 @@ import hashlib
 import io
 import json
 from pathlib import Path, PurePosixPath
+import re
 import sqlite3
 import struct
 import tempfile
@@ -26,7 +27,7 @@ PHONE_TYPES = {
 @contextmanager
 def open_dataset(path):
     if path.is_dir():
-        yield {f.name: f for f in path.iterdir() if f.is_file()}, lambda f: f.open("rb")
+        yield {f.name: f for f in path.iterdir() if f.is_file() and not f.name.startswith(".")}, lambda f: f.open("rb")
         return
     with zipfile.ZipFile(path) as archive:
         members = [i for i in archive.infolist() if not i.is_dir()]
@@ -153,6 +154,61 @@ def airpod_records(stream):
         yield name, (source, connection, segment), sensor, host, packet, sub_packet, sample_index
 
 
+def check_diagnostics(files, open_file, status, session_id, warnings, errors):
+    if not status and "diagnostics.ndjson" not in files:
+        return
+    status = status or {}
+    outcome = status.get("status", "unknown")
+    complete = outcome in ("complete", "complete_with_drops")
+    if outcome != "complete":
+        warnings.append(f"Diagnostic journal status: {outcome}")
+    journal = files.get("diagnostics.ndjson")
+    if journal is None:
+        if status.get("file") or complete:
+            errors.append("Diagnostic journal declared but absent")
+        return
+    if status.get("file") != "diagnostics.ndjson":
+        errors.append("Diagnostic status does not identify the journal")
+    first = last = capture_id = sequence = None
+    lines = lost = 0
+    markers = Counter()
+    issues = errors if complete else warnings
+    with open_file(journal) as stream:
+        for line in stream:
+            try:
+                row = json.loads(line)
+                kind = row["type"]
+                data = row["data"]
+                current = row["sequence"]
+                if not isinstance(current, int) or current <= 0 or not isinstance(data, dict):
+                    raise ValueError("invalid event fields")
+                if sequence is not None and (current != sequence + 1 or row["capture_id"] != capture_id):
+                    raise ValueError("journal sequence or capture changed")
+                if sequence is None:
+                    capture_id = row["capture_id"]
+                    first = kind
+                if kind in ("session_diagnostics_started", "session_diagnostics_ended"):
+                    if session_id and data["session_id"] != session_id:
+                        raise ValueError("journal belongs to a different session")
+                if kind == "session_marker":
+                    markers[data["marker"]] += 1
+                if kind == "journal_drop":
+                    lost += int(data["count"])
+                last, sequence = kind, current
+                lines += 1
+            except (TypeError, ValueError, KeyError) as error:
+                issues.append(f"Diagnostic journal, line {lines + 1}: {error}")
+                break
+    if complete:
+        if first != "session_diagnostics_started" or last != "session_diagnostics_ended":
+            errors.append("Diagnostic journal missing session bookends")
+        if lines != status.get("events") or lost != status.get("dropped_events"):
+            errors.append("Diagnostic journal count differs from the status file")
+        if outcome == "complete" and (lost or markers["SESSION_START"] != 1 or markers["SESSION_END"] != 1):
+            errors.append("Complete diagnostic journal has drops or lacks recording boundaries")
+    print(f"  diagnostic journal                               {lines:>8} events, {lost} drops")
+
+
 def validate_dataset(files, open_file, database):
     warnings = []
     errors = []
@@ -189,7 +245,8 @@ def validate_dataset(files, open_file, database):
     metadata = read_json("metadata.json", {})
     if not metadata:
         warnings.append("Metadata missing. Session configuration unavailable.")
-    app_version = tuple(int(part) for part in str(metadata.get("app_version", "0")).split(".") if part.isdigit())
+    version_prefix = re.match(r"^(\d+)\.(\d+)\.(\d+)", str(metadata.get("app_version", "")))
+    app_version = tuple(map(int, version_prefix.groups())) if version_prefix else ()
     recovered = metadata.get("recovered_from_unclean_exit") or "interrupted_session.json" in files
     strict = app_version >= (2, 4, 0) and not recovered
     if recovered:
@@ -319,6 +376,7 @@ def validate_dataset(files, open_file, database):
     if quality.get("queue_overflows", 0):
         warnings.append(f"Recorder reported {quality['queue_overflows']} queue overflows")
     print(f"{len(declared)} files in manifest, {sum(counts.values())} sensor records, {rx} RX chunks, {frames} frames")
+    check_diagnostics(files, open_file, read_json("diagnostics_status.json"), manifest.get("session_id"), warnings, errors)
     for name, count in sorted(counts.items()):
         print(f"  {name:<42} {count:>8}")
     for message in warnings:

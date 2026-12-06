@@ -1,6 +1,7 @@
 package com.example.storage
 
 import android.content.Context
+import com.example.diagnostics.UsbDiagnostics
 import com.example.recording.SessionMetadata
 import com.example.recording.SessionSummary
 import kotlinx.coroutines.Dispatchers
@@ -38,7 +39,10 @@ class SessionRepository(
       val recovered = mutableListOf<String>()
       for (dir in sessionsRoot.listFiles().orEmpty().filter { it.isDirectory }) {
         if (File(dir, "active_session.lock").exists()) {
-          if (runCatching { markInterrupted(dir) }.isSuccess) recovered += dir.name
+          if (runCatching {
+              UsbDiagnostics.recoverSession(dir)
+              markInterrupted(dir)
+            }.isSuccess) recovered += dir.name
         }
       }
       _recoveredSessionIds.value = recovered
