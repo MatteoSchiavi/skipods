@@ -40,6 +40,24 @@ import kotlin.math.abs
 class ProtocolAndDecoderTests {
 
   @Test
+  fun `confirm connect asks for discovery only when the exact route is unannounced`() {
+    val session = AapSession(RemoteHidDeviceRegistry()) {}
+    val requested = mutableListOf<Int>()
+    session.onUnannouncedDeviceConfirm = { requested.add(it) }
+    val right = MousePodsCaptureFixtures.buildSampleDeviceConnectFrame(deviceId = 7, locationId = 1)
+    session.handleIncomingPacket(right, 1_000_000, 1)
+
+    fun confirm(route: Int): ByteArray = RemoteHidEncoder.encodeAacpFrame(
+      AapProtocolConstants.RTBUDDY_DESCRIPTOR_SENSOR,
+      byteArrayOf(0, 1, 0, (route * 2).toByte(), 7, 2, 10, 0)
+    )
+
+    session.handleIncomingPacket(confirm(0), 2_000_000, 2)
+    session.handleIncomingPacket(confirm(1), 3_000_000, 3)
+    assertEquals(listOf(1), requested)
+  }
+
+  @Test
   fun `two physical sides can share the wire ID on separate routes without overwriting`() {
     val registry = RemoteHidDeviceRegistry()
     val session = AapSession(registry) {}

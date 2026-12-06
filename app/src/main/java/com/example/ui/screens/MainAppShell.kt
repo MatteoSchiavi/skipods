@@ -147,7 +147,7 @@ fun MainAppShell(
                 text = if (recorderState.isRecording) {
                   "REC ${formatDuration(recorderState.durationMs)} • ${recorderState.phoneSamplesWritten + recorderState.airPodSamplesWritten} samples"
                 } else {
-                  "Scientific Multi-IMU Acquisition v2.1"
+                  "Versione ${com.example.BuildConfig.VERSION_NAME}"
                 },
                 style = MaterialTheme.typography.labelSmall,
                 color = if (recorderState.isRecording) AlpineMint else MistGray

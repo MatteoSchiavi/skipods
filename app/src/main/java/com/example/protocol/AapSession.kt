@@ -89,6 +89,9 @@ class AapSession(
   var onActivationRequested: ((VirtualHidDevice, String) -> Unit)? = null
 
   @Volatile
+  var onUnannouncedDeviceConfirm: ((Int) -> Unit)? = null
+
+  @Volatile
   var onPrimarySideChanged: ((EarbudSide, Int, Int) -> Unit)? = null
 
   @Volatile
@@ -403,6 +406,10 @@ class AapSession(
 
               RemoteHidKind.DEVICE_CONFIRM_CONNECT -> {
                 onLog("DeviceConfirmConnect: id=${sub.deviceId} sideFlag=0x${sub.headerSideFlag.toString(16)}")
+                if (registry.resolveActiveDevice(sub.deviceId, sub.headerSideFlag) == null &&
+                  !registry.isAmbiguous(sub.deviceId, sub.headerSideFlag)) {
+                  onUnannouncedDeviceConfirm?.invoke((sub.headerSideFlag ushr 1) and 1)
+                }
               }
 
               RemoteHidKind.SET_REPORT -> {
