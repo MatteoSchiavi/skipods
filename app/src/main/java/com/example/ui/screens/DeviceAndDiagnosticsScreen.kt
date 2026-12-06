@@ -220,6 +220,11 @@ fun DeviceAndDiagnosticsScreen(
                 )
               }
 
+              Text(
+                selected?.let { "Dispositivo selezionato · ${it.name}" } ?: "Scegli un dispositivo dall’elenco.",
+                style = MaterialTheme.typography.labelSmall,
+                color = MistGray
+              )
               Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(
                   onClick = { viewModel.connectionManager.connectAndRunM0Diagnostic() },

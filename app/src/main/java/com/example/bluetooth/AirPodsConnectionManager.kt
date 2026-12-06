@@ -367,8 +367,7 @@ class AirPodsConnectionManager(
     val addr = device.address
     val uuids = runCatching { device.uuids?.map { it.uuid.toString() } }.getOrNull().orEmpty()
     val hasAppleAapUuid = uuids.any {
-      it.contains("74ec2172-0bad-4d01-8f77-997b2be0722a", ignoreCase = true) ||
-        it.contains("0000110b", ignoreCase = true)
+      it.equals(AapProtocolConstants.APPLE_AAP_SERVICE_UUID, ignoreCase = true)
     }
     val nameLower = name.lowercase(Locale.US)
     val isAirPods = nameLower.contains("airpods")
