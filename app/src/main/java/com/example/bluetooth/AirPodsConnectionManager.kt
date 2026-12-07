@@ -38,6 +38,8 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -114,6 +116,7 @@ class AirPodsConnectionManager internal constructor(
 
   private val _reconnectionHistory = MutableStateFlow<List<String>>(emptyList())
   val reconnectionHistory: StateFlow<List<String>> = _reconnectionHistory.asStateFlow()
+  private val adapterReadySignal = MutableStateFlow(0)
 
   private val _experimentSummary = MutableStateFlow("Idle")
   val experimentSummary: StateFlow<String> = _experimentSummary.asStateFlow()
@@ -702,7 +705,12 @@ class AirPodsConnectionManager internal constructor(
   }
 
   private fun canRetryConnection(): Boolean = transportDiagnostics.value.blocker.let {
-    it == TransportBlocker.IO_ERROR || it == TransportBlocker.NONE
+    it == TransportBlocker.IO_ERROR || it == TransportBlocker.NONE || it == TransportBlocker.BLUETOOTH_DISABLED
+  }
+
+  internal fun onBluetoothAdapterPoweredOn() {
+    adapterReadySignal.update { it + 1 }
+    _secondConnection.value?.onBluetoothAdapterPoweredOn()
   }
 
   private suspend fun activateDevmotionDevice(
@@ -798,6 +806,9 @@ class AirPodsConnectionManager internal constructor(
       if (transportDiagnostics.value.state == TransportConnectionState.CONNECTED && result.isFailure) {
         appendLog("Recording IMU target ${targetHz}Hz pending: ${result.exceptionOrNull()?.message}")
       }
+    }
+    if (!isConnected && connectJob?.isActive != true && canRetryConnection()) {
+      reconnectTarget?.let { scheduleReconnect(it) }
     }
     if (includeRaw) {
       sendRawServiceInterval(
@@ -1203,19 +1214,28 @@ class AirPodsConnectionManager internal constructor(
 
   @Synchronized
   private fun scheduleReconnect(target: PairedDeviceInfo, stalledImu: Pair<Int, Int>? = null) {
-    if (!autoReconnectEnabled || reconnectJob?.isActive == true) return
+    if (!isAutoReconnectTarget(target) || reconnectJob?.isActive == true) return
     reconnectJob = scope.launch {
       val delays = listOf(2000L, 4000L, 8000L, 16000L)
-      for ((attempt, delayMs) in delays.withIndex()) {
-        val reason = if (attempt == 0 && stalledImu != null) "IMU unavailable" else "transport recovery"
+      var attempt = 0
+      var pendingStall = stalledImu
+      while (attempt < delays.size && isAutoReconnectTarget(target)) {
+        if (transportDiagnostics.value.blocker == TransportBlocker.BLUETOOTH_DISABLED) {
+          appendLog("Auto-reconnect pending: waiting for the Bluetooth adapter")
+          if (!waitForBluetoothAdapter(target)) return@launch
+        }
+        val delayMs = delays[attempt]
+        val reason = if (pendingStall != null) "IMU unavailable" else "transport recovery"
         val msg = "Reconnect attempt ${attempt + 1}/${delays.size} in ${delayMs / 1000}s for ${target.name} ($reason)"
         _reconnectionHistory.value = (_reconnectionHistory.value + "${formatLocalTime()} $msg").takeLast(50)
         appendLog(msg)
         delay(delayMs)
-        if (!autoReconnectEnabled) return@launch
         val connected = connectionMutex.withLock {
-          if (!autoReconnectEnabled || (attempt == 0 && stalledImu != null &&
-            !claimStalledImuReconnect(stalledImu.first, stalledImu.second))) return@withLock null
+          if (!isAutoReconnectTarget(target)) return@withLock null
+          pendingStall?.let { (connection, sensor) ->
+            if (!claimStalledImuReconnect(connection, sensor)) return@withLock null
+          }
+          pendingStall = null
           performSingleConnectAttempt(target, isReconnect = true)
         } ?: return@launch
         if (connected && transportDiagnostics.value.state == TransportConnectionState.CONNECTED) {
@@ -1226,8 +1246,21 @@ class AirPodsConnectionManager internal constructor(
           appendLog("Stopping auto-reconnect due to non-transient blocker: ${transportDiagnostics.value.blocker}")
           return@launch
         }
+        if (transportDiagnostics.value.blocker != TransportBlocker.BLUETOOTH_DISABLED) attempt++
       }
     }
+  }
+
+  private fun isAutoReconnectTarget(target: PairedDeviceInfo): Boolean =
+    autoReconnectEnabled && reconnectTarget?.address == target.address
+
+  private suspend fun waitForBluetoothAdapter(target: PairedDeviceInfo): Boolean {
+    while (isAutoReconnectTarget(target) && hasBluetoothPermissions()) {
+      val signal = adapterReadySignal.value
+      if (transport.isAdapterEnabled) return true
+      withTimeoutOrNull(30_000L) { adapterReadySignal.first { it != signal } }
+    }
+    return false
   }
 
   private fun recordPacketDiagnosticOnly(pkt: TimestampedPacket) {

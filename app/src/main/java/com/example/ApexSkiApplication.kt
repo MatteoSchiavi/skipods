@@ -1,6 +1,12 @@
 package com.example
 
 import android.app.Application
+import android.bluetooth.BluetoothAdapter
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import androidx.core.content.ContextCompat
 import com.example.bluetooth.AirPodsConnectionManager
 import com.example.calibration.CalibrationEngine
 import com.example.diagnostics.UsbDiagnostics
@@ -51,6 +57,17 @@ class ApexSkiApplication : Application() {
       }
     }
     connectionManager = AirPodsConnectionManager(this)
+    ContextCompat.registerReceiver(this, object : BroadcastReceiver() {
+      override fun onReceive(context: Context, intent: Intent) {
+        if (intent.action != BluetoothAdapter.ACTION_STATE_CHANGED) return
+        val state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
+        UsbDiagnostics.record("bluetooth_adapter_state") {
+          mapOf("state" to state, "previous_state" to
+            intent.getIntExtra(BluetoothAdapter.EXTRA_PREVIOUS_STATE, BluetoothAdapter.ERROR))
+        }
+        if (state == BluetoothAdapter.STATE_ON) connectionManager.onBluetoothAdapterPoweredOn()
+      }
+    }, IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED), ContextCompat.RECEIVER_EXPORTED)
     androidSensorSource = AndroidSensorSource(this)
     coordinator = DualSensorCoordinator(connectionManager, androidSensorSource)
     calibrationEngine = CalibrationEngine()

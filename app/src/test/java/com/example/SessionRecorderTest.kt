@@ -1,14 +1,17 @@
 package com.example
 
+import android.Manifest
 import android.app.Application
 import android.hardware.Sensor
 import android.os.SystemClock
 import androidx.test.core.app.ApplicationProvider
 import com.example.bluetooth.AirPodsConnectionManager
 import com.example.bluetooth.BluetoothTransport
+import com.example.bluetooth.ImuStreamStatus
 import com.example.bluetooth.PacketDirection
 import com.example.bluetooth.PairedDeviceInfo
 import com.example.bluetooth.TimestampedPacket
+import com.example.bluetooth.TransportBlocker
 import com.example.bluetooth.TransportConnectionState
 import com.example.bluetooth.TransportDiagnostics
 import com.example.calibration.CalibrationEngine
@@ -50,12 +53,14 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.zip.ZipFile
 
@@ -207,6 +212,65 @@ class SessionRecorderTest {
   }
 
   @Test
+  fun `radio loss waits for the adapter and confirms recovery with fresh motion`() = runBlocking {
+    val context = ApplicationProvider.getApplicationContext<Application>()
+    shadowOf(context).grantPermissions(Manifest.permission.BLUETOOTH_CONNECT)
+    val link = RecorderTestTransport(0, AtomicLong())
+    val connection = AirPodsConnectionManager(context, transportFactory = { _, _, _ -> link })
+    DualSensorCoordinator(connection, AndroidSensorSource(context))
+    val device = PairedDeviceInfo("AirPods", "12:34:56:78:AA:01", "12:34:XX:XX:AA:01", 12, 3, emptyList(), true, "test")
+    connection.selectDevice(device)
+    connection.connectAndRunM0Diagnostic()
+    try {
+      awaitConnectionTest { connection.imuStreamStatus.value == ImuStreamStatus.WAITING_FOR_SERVICE }
+      val originalSegment = link.connectionSegment
+      link.isAdapterEnabled = false
+      link.diagnostics.value = link.diagnostics.value.copy(
+        state = TransportConnectionState.ERROR, blocker = TransportBlocker.IO_ERROR
+      )
+      awaitConnectionTest { link.diagnostics.value.blocker == TransportBlocker.BLUETOOTH_DISABLED }
+      delay(2_200)
+      assertEquals(2, link.connectionAttempts.get())
+
+      link.isAdapterEnabled = true
+      connection.onBluetoothAdapterPoweredOn()
+      awaitConnectionTest {
+        link.connectionSegment != originalSegment &&
+          connection.imuStreamStatus.value == ImuStreamStatus.WAITING_FOR_SERVICE
+      }
+      assertEquals(3, link.connectionAttempts.get())
+      link.receive(MousePodsCaptureFixtures.buildSampleDeviceConnectFrame(locationId = 1), SystemClock.elapsedRealtimeNanos())
+      link.receive(MousePodsCaptureFixtures.buildDevmotion6InputReportFrame(), SystemClock.elapsedRealtimeNanos())
+      awaitConnectionTest { connection.imuStreamStatus.value == ImuStreamStatus.LIVE }
+    } finally {
+      connection.disconnect()
+    }
+  }
+
+  @Test
+  fun `manual disconnect cancels a connection waiting for Bluetooth`() = runBlocking {
+    val context = ApplicationProvider.getApplicationContext<Application>()
+    shadowOf(context).grantPermissions(Manifest.permission.BLUETOOTH_CONNECT)
+    val link = RecorderTestTransport(0, AtomicLong()).apply { isAdapterEnabled = false }
+    val connection = AirPodsConnectionManager(context, transportFactory = { _, _, _ -> link })
+    connection.selectDevice(PairedDeviceInfo(
+      "AirPods", "12:34:56:78:AA:01", "12:34:XX:XX:AA:01", 12, 3, emptyList(), true, "test"
+    ))
+    connection.connectAndRunM0Diagnostic()
+    awaitConnectionTest { link.diagnostics.value.blocker == TransportBlocker.BLUETOOTH_DISABLED }
+    connection.disconnect()
+    awaitConnectionTest { link.diagnostics.value.state == TransportConnectionState.DISCONNECTED }
+    link.isAdapterEnabled = true
+    connection.onBluetoothAdapterPoweredOn()
+    delay(2_200)
+    assertEquals(1, link.connectionAttempts.get())
+  }
+
+  private suspend fun awaitConnectionTest(condition: () -> Boolean) = withTimeout(6_000) {
+    while (!condition()) delay(10)
+  }
+
+  @Test
   fun `each session writes its own samples and automatic boundaries`() = runBlocking {
     val context = ApplicationProvider.getApplicationContext<Application>()
     val connection = AirPodsConnectionManager(context)
@@ -311,6 +375,8 @@ private class RecorderTestTransport(
 ) : BluetoothTransport {
   override val transportId = "test_bluetooth_$link"
   override val diagnostics = MutableStateFlow(TransportDiagnostics())
+  @Volatile override var isAdapterEnabled = true
+  val connectionAttempts = AtomicInteger()
   override val incomingPackets = emptyFlow<TimestampedPacket>()
   override val outgoingPackets = emptyFlow<TimestampedPacket>()
   override var onPacketCallback: ((TimestampedPacket) -> Unit)? = null
@@ -318,7 +384,16 @@ private class RecorderTestTransport(
     private set
 
   override suspend fun connect(deviceAddress: String, segmentId: Int): Result<Unit> {
-    diagnostics.value = diagnostics.value.copy(state = TransportConnectionState.CONNECTED)
+    connectionAttempts.incrementAndGet()
+    if (!isAdapterEnabled) {
+      diagnostics.value = diagnostics.value.copy(
+        state = TransportConnectionState.BLOCKED, blocker = TransportBlocker.BLUETOOTH_DISABLED
+      )
+      return Result.failure(IllegalStateException("Bluetooth adapter disabled"))
+    }
+    diagnostics.value = diagnostics.value.copy(
+      state = TransportConnectionState.CONNECTED, blocker = TransportBlocker.NONE
+    )
     connectionSegment = segmentId
     return Result.success(Unit)
   }
@@ -326,7 +401,9 @@ private class RecorderTestTransport(
   override suspend fun send(payload: ByteArray, segmentId: Int): Result<Unit> = Result.success(Unit)
 
   override suspend fun disconnect() {
-    diagnostics.value = diagnostics.value.copy(state = TransportConnectionState.DISCONNECTED)
+    diagnostics.value = diagnostics.value.copy(
+      state = TransportConnectionState.DISCONNECTED, blocker = TransportBlocker.NONE
+    )
   }
 
   fun receive(frame: ByteArray, nowNs: Long) {

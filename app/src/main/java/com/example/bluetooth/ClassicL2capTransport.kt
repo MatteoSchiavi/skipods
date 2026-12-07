@@ -75,6 +75,10 @@ class ClassicL2capTransport(
   private val bluetoothAdapter: BluetoothAdapter?
     get() = (context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
 
+  override val isAdapterEnabled: Boolean
+    @SuppressLint("MissingPermission")
+    get() = runCatching { bluetoothAdapter?.isEnabled == true }.getOrDefault(false)
+
   fun hasBluetoothConnectPermission(): Boolean {
     return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
       ContextCompat.checkSelfPermission(
@@ -115,7 +119,7 @@ class ClassicL2capTransport(
         }
 
         val adapter = bluetoothAdapter
-        if (adapter == null || !adapter.isEnabled) {
+        if (adapter == null || !isAdapterEnabled) {
           val msg = "Bluetooth adapter unavailable or disabled."
           updateDiag(
             state = TransportConnectionState.BLOCKED,

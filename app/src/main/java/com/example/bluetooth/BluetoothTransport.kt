@@ -82,6 +82,7 @@ data class PairedDeviceInfo(
 interface BluetoothTransport {
   val transportId: String
   val diagnostics: StateFlow<TransportDiagnostics>
+  val isAdapterEnabled: Boolean get() = true
   val incomingPackets: Flow<TimestampedPacket>
   val outgoingPackets: Flow<TimestampedPacket>
   var onPacketCallback: ((TimestampedPacket) -> Unit)?
