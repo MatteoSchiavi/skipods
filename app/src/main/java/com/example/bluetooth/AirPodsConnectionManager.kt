@@ -41,6 +41,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -167,6 +168,7 @@ class AirPodsConnectionManager(
   @Volatile private var autoReconnectEnabled = false
   @Volatile private var reconnectTarget: PairedDeviceInfo? = null
   @Volatile private var autoMotionEnabled = true
+  @Volatile private var recordingRawEnabled = false
   @Volatile var requestedStreamHz: Int = 100
 
   private val timeFormat = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
@@ -175,7 +177,11 @@ class AirPodsConnectionManager(
     aapSession.operatingMode = _operatingMode.value
     aapSession.onActivationRequested = { device, reason ->
       scope.launch {
-        if (autoMotionEnabled) activateDevmotionDevice(device, requestedStreamHz, reason)
+        if (device.isDevmotion6) {
+          if (autoMotionEnabled) activateDevmotionDevice(device, requestedStreamHz, reason)
+        } else if (recordingRawEnabled && autoMotionEnabled) {
+          sendRawServiceInterval(listOf(device), "recording", requestedStreamHz, automatic = true)
+        }
       }
     }
     aapSession.onUnannouncedDeviceConfirm = { route ->
@@ -673,12 +679,31 @@ class AirPodsConnectionManager(
   suspend fun startRawAccelStream(targetHz: Int): Result<Int> =
     sendRawServiceInterval(deviceRegistry.findRawAccelDevices(), "accel", targetHz)
 
-  suspend fun applyRecordingImuRate(targetHz: Int) {
-    if (targetHz == requestedStreamHz && autoMotionEnabled && imuStreamStatus.value == ImuStreamStatus.LIVE) return
-    val result = startImuStream(targetHz)
-    if (transportDiagnostics.value.state == TransportConnectionState.CONNECTED && result.isFailure) {
-      appendLog("Recording IMU target ${targetHz}Hz pending: ${result.exceptionOrNull()?.message}")
+  suspend fun applyRecordingImuRate(targetHz: Int, includeRaw: Boolean) {
+    val updateFused = targetHz != requestedStreamHz || !autoMotionEnabled || imuStreamStatus.value != ImuStreamStatus.LIVE
+    requestedStreamHz = targetHz
+    recordingRawEnabled = includeRaw
+    if (updateFused) {
+      val result = startImuStream(targetHz)
+      if (transportDiagnostics.value.state == TransportConnectionState.CONNECTED && result.isFailure) {
+        appendLog("Recording IMU target ${targetHz}Hz pending: ${result.exceptionOrNull()?.message}")
+      }
     }
+    if (includeRaw) {
+      sendRawServiceInterval(
+        deviceRegistry.findRawAccelDevices() + deviceRegistry.findRawGyroDevices(),
+        "recording", targetHz, automatic = true
+      )
+    }
+  }
+
+  suspend fun finishRecordingRaw() {
+    if (!recordingRawEnabled) return
+    recordingRawEnabled = false
+    sendRawServiceInterval(
+      deviceRegistry.findRawAccelDevices() + deviceRegistry.findRawGyroDevices(),
+      "recording stopped", 0
+    )
   }
 
   suspend fun startRawGyroStream(targetHz: Int): Result<Int> =
@@ -694,7 +719,8 @@ class AirPodsConnectionManager(
   private suspend fun sendRawServiceInterval(
     targets: List<VirtualHidDevice>,
     label: String,
-    targetHz: Int
+    targetHz: Int,
+    automatic: Boolean = false
   ): Result<Int> = commandMutex.withLock {
     if (targets.isEmpty()) {
       return@withLock Result.failure(IllegalStateException("No active $label RemoteHID services announced"))
@@ -703,6 +729,7 @@ class AirPodsConnectionManager(
     var sent = 0
     val segId = deviceRegistry.currentSegmentId()
     for (dev in targets) {
+      if (automatic && (!recordingRawEnabled || !autoMotionEnabled || targetHz != requestedStreamHz)) break
       if (dev.connectionSegmentId != segId ||
         deviceRegistry.resolveActiveDevice(dev.deviceId, dev.headerSideFlag) !== dev) continue
       val sideBit = (dev.headerSideFlag ushr 1) and 0x01
@@ -910,10 +937,14 @@ class AirPodsConnectionManager(
     benchmarkJob = scope.launch {
       try {
         stopImuStream()
-        delay(750)
-        val drainedAt = SystemClock.elapsedRealtimeNanos()
-        delay(1000)
-        check(lastMotionNs <= drainedAt) { "Persistono stream di movimento dopo il comando di stop" }
+        val stopRequested = SystemClock.elapsedRealtimeNanos()
+        val drained = withTimeoutOrNull(10_000L) {
+          while (SystemClock.elapsedRealtimeNanos() - maxOf(stopRequested, lastMotionNs) < 1_000_000_000L) {
+            delay(250L)
+          }
+          true
+        } == true
+        check(drained) { "Persistono stream di movimento dopo il comando di stop" }
         startImuStream(targetHz).getOrThrow()
         delay(2000)
         val segment = deviceRegistry.currentSegmentId()

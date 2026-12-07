@@ -18,12 +18,18 @@ object MousePodsCaptureFixtures {
     locationId: Int = 2, // 2 = Left, 1 = Right
     serviceName: String = "devmotion6",
     generation: Int = 1,
-    useAccessoryServiceKey: Boolean = true
+    useAccessoryServiceKey: Boolean = true,
+    serialDataBase64: String? = null
   ): ByteArray {
     val serviceTag = if (useAccessoryServiceKey) {
       "<key>AccessoryService</key><string>$serviceName</string>"
     } else {
       "<key>Product</key><string>$serviceName</string>"
+    }
+    val serialTag = if (serialDataBase64 != null) {
+      "<data>$serialDataBase64</data>"
+    } else {
+      "<string>TEST-AP3-SERIAL-$locationId</string>"
     }
     val plist = """
       <?xml version="1.0" encoding="UTF-8"?>
@@ -34,7 +40,7 @@ object MousePodsCaptureFixtures {
         <key>ProductID</key><integer>8211</integer>
         <key>MaxReportSize</key><integer>64</integer>
         $serviceTag
-        <key>SerialNumber</key><string>TEST-AP3-SERIAL-$locationId</string>
+        <key>SerialNumber</key>$serialTag
         <key>ReportDescriptor</key><data>BQEJAqEBCQ==</data>
       </dict>
       </plist>

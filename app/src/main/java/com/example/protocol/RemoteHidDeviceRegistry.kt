@@ -65,7 +65,9 @@ class RemoteHidDeviceRegistry {
     }
 
     if (info.side != EarbudSide.UNKNOWN && info.serialHash != null) {
-      verifiedSerialToSide[info.serialHash] = info.side
+      verifiedSerialToSide.merge(info.serialHash, info.side) { previous, announced ->
+        if (previous == announced) announced else EarbudSide.UNKNOWN
+      }
     }
 
     val device = VirtualHidDevice(

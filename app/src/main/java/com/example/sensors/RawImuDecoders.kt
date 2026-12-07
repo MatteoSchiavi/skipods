@@ -15,6 +15,7 @@ import java.nio.ByteOrder
  * RAW_INT_UNVERIFIED (never substitutes unverified Q16/int16 fallback as physical units).
  */
 object DescriptorDrivenRawDecoder {
+  internal const val AIRPODS3_CLOCK_MICROS = "AIRPODS3_HID_VENDOR_CLOCK_US"
 
   fun decode(
     streamKind: String, // "accel" or "gyro"
@@ -52,9 +53,9 @@ object DescriptorDrivenRawDecoder {
         val vals = layout.fields.map { f ->
           HidReportDescriptorParser.readSignedIntBits(dataSlice, f.bitOffset, f.bitSize, f.isSigned)?.toInt()
         }
-        if (vals.all { it != null }) {
-          // Pick the 3 primary axis fields (or first 3 fields) and preserve remaining integer fields
-          val axisIndices = findAxisIndices(layout)
+        // Vendor fields can be wider than the axes. Their presence does not invalidate X/Y/Z.
+        val axisIndices = findAxisIndices(layout, streamKind)
+        if (axisIndices.all { vals[it] != null }) {
           val f0 = layout.fields[axisIndices[0]]
           val f1 = layout.fields[axisIndices[1]]
           val f2 = layout.fields[axisIndices[2]]
@@ -71,7 +72,14 @@ object DescriptorDrivenRawDecoder {
           val physY = if (s0 != null && s1 != null && s2 != null) (ry * s1).toFloat() else Float.NaN
           val physZ = if (s0 != null && s1 != null && s2 != null) (rz * s2).toFloat() else Float.NaN
           val unitStr = if (verified) (f0.verifiedUnitLabel ?: "RAW_INT_UNVERIFIED") else "RAW_INT_UNVERIFIED"
-          val layoutSrc = if (verified) "HID_DESCRIPTOR_VERIFIED" else "HID_DESCRIPTOR_RAW_NO_UNITS"
+          val deviceClock = if (observedTypeAndId && sensorTimestampRaw == null) {
+            readAirPods3DeviceClock(dataSlice, layout, axisIndices, streamKind)
+          } else null
+          val layoutSrc = when {
+            deviceClock != null -> AIRPODS3_CLOCK_MICROS
+            verified -> "HID_DESCRIPTOR_VERIFIED"
+            else -> "HID_DESCRIPTOR_RAW_NO_UNITS"
+          }
 
           return AirPodsRawSample(
             sessionId = sessionId,
@@ -82,7 +90,7 @@ object DescriptorDrivenRawDecoder {
             connectionSegmentId = connectionSegmentId,
             segmentId = segmentId,
             sampleIndex = sampleIndex,
-            sensorTimestampRaw = sensorTimestampRaw,
+            sensorTimestampRaw = sensorTimestampRaw ?: deviceClock,
             hostMonotonicNs = hostMonotonicNs,
             hostUtcMs = hostUtcMs,
             rawX = rx,
@@ -183,17 +191,34 @@ object DescriptorDrivenRawDecoder {
     return parsed.defaultInputLayout
   }
 
-  private fun findAxisIndices(layout: HidInputReportLayout): IntArray {
+  private fun readAirPods3DeviceClock(
+    payload: ByteArray, layout: HidInputReportLayout, axes: IntArray, streamKind: String
+  ): Long? {
+    val firstAxis = if (streamKind == "accel") 0x0453 else 0x0457
+    if (axes.withIndex().any { (index, field) ->
+        val axis = layout.fields[field]
+        axis.usagePage != 0x20 || axis.usage != firstAxis + index || axis.bitSize != 32
+      }) return null
+    // The verified 29-byte AirPods report ends with a vendor HID clock in microseconds.
+    val clock = layout.fields.firstOrNull {
+      it.usagePage == 0xFF15 && it.usage == 2 && it.bitOffset == 152 && it.bitSize == 64
+    } ?: return null
+    val offset = clock.bitOffset / 8
+    if (offset + Long.SIZE_BYTES > payload.size) return null
+    return ByteBuffer.wrap(payload).order(ByteOrder.LITTLE_ENDIAN).getLong(offset)
+      .takeIf { it in 1..Long.MAX_VALUE / 1_000 }
+  }
+
+  private fun findAxisIndices(layout: HidInputReportLayout, streamKind: String): IntArray {
     val fields = layout.fields
-    // Standard Generic Desktop X/Y/Z usages (0x30, 0x31, 0x32) or Sensor 3D X/Y/Z usages
-    val xIdx = fields.indexOfFirst { it.usage == 0x30 || (it.usage and 0xFF) == 0x30 || (it.usage and 0xFF) == 0x53 }
-    val yIdx = fields.indexOfFirst { it.usage == 0x31 || (it.usage and 0xFF) == 0x31 || (it.usage and 0xFF) == 0x54 }
-    val zIdx = fields.indexOfFirst { it.usage == 0x32 || (it.usage and 0xFF) == 0x32 || (it.usage and 0xFF) == 0x55 }
-    if (xIdx >= 0 && yIdx >= 0 && zIdx >= 0) {
-      return intArrayOf(xIdx, yIdx, zIdx)
+    val firstAxis = if (streamKind == "accel") 0x0453 else 0x0457
+    val namedAxes = IntArray(3) { axis ->
+      fields.indexOfFirst {
+        (it.usagePage == 0x01 && it.usage == 0x30 + axis) ||
+          (it.usagePage == 0x20 && it.usage == firstAxis + axis)
+      }
     }
-    val n = fields.size
-    return if (n >= 3) intArrayOf(0, 1, 2) else intArrayOf(0, 0, 0)
+    return if (namedAxes.all { it >= 0 }) namedAxes else intArrayOf(0, 1, 2)
   }
 
   private data class QuadStr(val x: Int, val y: Int, val z: Int, val label: String)

@@ -213,7 +213,11 @@ object RemoteHidDecoder {
         val accessoryService = dict["AccessoryService"]?.toString()?.takeIf { it.isNotBlank() }
         val product = dict["Product"]?.toString()?.takeIf { it.isNotBlank() }
         val transport = dict["Transport"]?.toString()?.takeIf { it.isNotBlank() }
-        val serial = dict["SerialNumber"]?.toString()?.takeIf { it.isNotBlank() }
+        val serial = when (val value = dict["SerialNumber"]) {
+          is ByteArray -> value.takeIf { bytes -> bytes.any { it != 0.toByte() } }
+          is String -> value.takeIf { it.isNotBlank() }?.toByteArray(Charsets.UTF_8)
+          else -> null
+        }
         val descriptorBytes = (dict["ReportDescriptor"] as? ByteArray) ?: ByteArray(0)
         val parsedHid = if (descriptorBytes.isNotEmpty()) {
           HidReportDescriptorParser.parse(descriptorBytes)
@@ -273,8 +277,8 @@ object RemoteHidDecoder {
     }
   }
 
-  private fun sha256Short(input: String): String {
-    val digest = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
+  private fun sha256Short(input: ByteArray): String {
+    val digest = MessageDigest.getInstance("SHA-256").digest(input)
     return digest.take(6).joinToString("") { "%02x".format(it) }
   }
 }

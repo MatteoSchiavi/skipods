@@ -86,7 +86,8 @@ data class SamplingConfig(
   val pressureHz: Int = 5,
   val maxBatchLatencyMs: Int = 100,
   val airPodsTargetHz: Int = 100,
-  val includeUncalibratedMagnetometer: Boolean = true
+  val includeUncalibratedMagnetometer: Boolean = true,
+  val airPodsIncludeRaw: Boolean = false
 ) {
   companion object {
     fun forProfile(profile: AcquisitionProfile): SamplingConfig = when (profile) {
@@ -244,6 +245,11 @@ data class AirPodsRawSample(
   val wireDeviceId: Int = 0,
   val originalReport: ByteArray
 ) {
+  val sensorTimestampNs: Long?
+    get() = sensorTimestampRaw?.takeIf {
+      layoutSource == DescriptorDrivenRawDecoder.AIRPODS3_CLOCK_MICROS && it in 1..Long.MAX_VALUE / 1_000
+    }?.times(1_000L)
+
   override fun equals(other: Any?): Boolean {
     if (this === other) return true
     if (other !is AirPodsRawSample) return false

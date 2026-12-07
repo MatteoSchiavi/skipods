@@ -268,6 +268,7 @@ class ExportManager(
       2. Clocks:
          - Primary monotonic host clock: SystemClock.elapsedRealtimeNanos()
          - Android SensorEvent.timestamp is preserved unmodified alongside callback arrival time.
+         - In AirPods raw CSV rows with layout AIRPODS3_HID_VENDOR_CLOCK_US, sensor_timestamp_raw is in microseconds.
          - clock_anchors.csv maps host monotonic time to UTC for alignment with Garmin Fenix 7 Pro FIT files (~1s resolution).
       3. Coordinates:
          - Torso/Boot calibration profiles use right-handed convention: X=forward, Y=left, Z=upward.

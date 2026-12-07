@@ -29,6 +29,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.File
@@ -466,7 +467,11 @@ class ApexSkiViewModel(application: Application) : AndroidViewModel(application)
   }
 
   fun selectProfile(profile: AcquisitionProfile) {
-    _samplingConfig.value = SamplingConfig.forProfile(profile)
+    _samplingConfig.update { SamplingConfig.forProfile(profile).copy(airPodsIncludeRaw = it.airPodsIncludeRaw) }
+  }
+
+  fun setAirPodsRawEnabled(enabled: Boolean) {
+    _samplingConfig.update { it.copy(airPodsIncludeRaw = enabled) }
   }
 
   fun updateCustomConfig(transform: (SamplingConfig) -> SamplingConfig) {

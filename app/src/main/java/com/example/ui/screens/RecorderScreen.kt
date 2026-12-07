@@ -283,6 +283,12 @@ fun RecorderScreen(
             style = MaterialTheme.typography.bodyMedium,
             color = MistGray
           )
+          FilterChip(
+            selected = sampling.airPodsIncludeRaw,
+            enabled = !rec.isRecording && !rec.isFinalizing,
+            onClick = { viewModel.setAirPodsRawEnabled(!sampling.airPodsIncludeRaw) },
+            label = { Text("Registra anche accel e gyro raw") }
+          )
 
           AnimatedVisibility(visible = showCustomRates) {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {

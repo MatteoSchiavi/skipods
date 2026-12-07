@@ -392,8 +392,9 @@ class AapSession(
                   publishDiagnosticsSnapshot()
                   if (registry.isAmbiguous(dev.deviceId, dev.headerSideFlag)) {
                     onLog("RemoteHID route collision: wire=${dev.deviceId} header=${dev.headerSideFlag}; physical identity unavailable")
-                  } else if (dev.isDevmotion6 && registry.resolveActiveDevice(dev.deviceId, dev.headerSideFlag) === dev) {
-                    onActivationRequested?.invoke(dev, "DeviceConnect devmotion6 (id=${dev.deviceId}, side=${dev.side.label})")
+                  } else if ((dev.isDevmotion6 || dev.isRawAccel || dev.isRawGyro) &&
+                    registry.resolveActiveDevice(dev.deviceId, dev.headerSideFlag) === dev) {
+                    onActivationRequested?.invoke(dev, "DeviceConnect ${dev.serviceName} (id=${dev.deviceId}, side=${dev.side.label})")
                   }
                 }
               }

@@ -317,7 +317,8 @@ class SessionRecorder(
               "primary" to connectionManager.aapSession.primarySide.value.name,
               "connection_segment" to connectionManager.deviceRegistry.currentSegmentId(),
               "sensor_segment" to connectionManager.deviceRegistry.currentSensorSegmentId(),
-              "airpods_target_hz" to samplingConfig.airPodsTargetHz
+              "airpods_target_hz" to samplingConfig.airPodsTargetHz,
+              "airpods_include_raw" to samplingConfig.airPodsIncludeRaw
             )
           }
           decoderErrorsAtStart = connectionManager.aapSession.totalDecoderErrors
@@ -371,7 +372,7 @@ class SessionRecorder(
       }
       coordinator.androidSensorSource.start(samplingConfig)
       check(_state.value.recordingError == null) { _state.value.recordingError.orEmpty() }
-      connectionManager.applyRecordingImuRate(samplingConfig.airPodsTargetHz)
+      connectionManager.applyRecordingImuRate(samplingConfig.airPodsTargetHz, samplingConfig.airPodsIncludeRaw)
 
       // Live UI telemetry ticker (1 Hz)
       tickerJob = scope.launch {
@@ -505,7 +506,9 @@ class SessionRecorder(
             throw error
           }
           _state.update { it.copy(isPaused = false, lastPhoneWriteNs = 0, lastAirPodWriteNs = 0, lastLeftWriteNs = 0, lastRightWriteNs = 0) }
-          if (_state.value.expectsAirPods) connectionManager.startImuStream(metadata.samplingConfig.airPodsTargetHz)
+          if (_state.value.expectsAirPods) connectionManager.applyRecordingImuRate(
+            metadata.samplingConfig.airPodsTargetHz, metadata.samplingConfig.airPodsIncludeRaw
+          )
         }
         Unit
       }
@@ -607,6 +610,11 @@ class SessionRecorder(
           statsList.none { it.streamName.startsWith("imu_") && it.streamName.endsWith("_fused") }) {
           add("airpods_fused (no samples written)")
         }
+        if (state.expectsAirPods && meta?.samplingConfig?.airPodsIncludeRaw == true) {
+          for (kind in listOf("accel", "gyro")) {
+            if (statsList.none { it.streamName.endsWith("_raw_$kind") }) add("airpods_raw_$kind (no samples written)")
+          }
+        }
         inventory.filter { !it.available }.forEach { add("${it.stringType} (hardware unavailable)") }
         inventory.filter { it.available && it.requestedHz > 0 }.forEach { sensor ->
           val filename = AndroidSensorDescriptor.csvFileNameForType(sensor.sensorType)
@@ -669,6 +677,7 @@ class SessionRecorder(
       }
     }
     tickerJob?.cancelAndJoin()
+    connectionManager.finishRecordingRaw()
     closingQueue = null
     writerJob = null
     tickerJob = null
@@ -879,9 +888,11 @@ class SessionRecorder(
         is RecordItem.RawSample -> {
           val sample = item.s
           val bytes = airPodsWriter.value.writeRaw(sample)
-          val key = WrittenStreamKey("imu_${sample.earbudSide.label.lowercase(Locale.ROOT)}_raw_${sample.streamKind}", "host_receive",
+          val deviceTimestamp = sample.sensorTimestampNs
+          val key = WrittenStreamKey("imu_${sample.earbudSide.label.lowercase(Locale.ROOT)}_raw_${sample.streamKind}",
+            if (deviceTimestamp != null) "airpod_device" else "host_receive",
             sample.sensorId, sample.connectionSegmentId, sample.segmentId)
-          recordWrittenSample(key, requestedAirPodsHz, sample.hostMonotonicNs)
+          recordWrittenSample(key, requestedAirPodsHz, deviceTimestamp ?: sample.hostMonotonicNs)
           airPodCount.incrementAndGet()
           recordAirPodArrival(sample.earbudSide, sample.hostMonotonicNs)
           bytes

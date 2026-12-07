@@ -37,6 +37,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.Base64
 import kotlin.math.abs
 
 class ProtocolAndDecoderTests {
@@ -54,6 +55,34 @@ class ProtocolAndDecoderTests {
     val announced = registry.resolveActiveDevice(7)
     assertNotSame(original, announced)
     assertSame(announced, registry.findDevmotion6Devices().single())
+  }
+
+  @Test
+  fun `binary AirPod serial stays stable across services and new sensor segments`() {
+    val registry = RemoteHidDeviceRegistry()
+    val session = AapSession(registry) {}
+    fun serialData(side: String): String = Base64.getEncoder().encodeToString("TEST-SERIAL-$side".toByteArray())
+    val rightData = serialData("RIGHT")
+    val fused = MousePodsCaptureFixtures.buildSampleDeviceConnectFrame(locationId = 1, serialDataBase64 = rightData)
+    val accel = MousePodsCaptureFixtures.buildSampleDeviceConnectFrame(
+      deviceId = 4, locationId = 1, serviceName = "accel", serialDataBase64 = rightData
+    )
+    session.handleIncomingPacket(fused, 1_000_000, 1)
+    session.handleIncomingPacket(accel, 2_000_000, 2)
+    val rightHash = checkNotNull(registry.resolveActiveDevice(7)?.serialHash)
+    assertEquals(rightHash, registry.resolveActiveDevice(4)?.serialHash)
+
+    registry.invalidateActiveForPrimarySwitch()
+    session.handleIncomingPacket(fused, 3_000_000, 3)
+    assertEquals(rightHash, registry.resolveActiveDevice(7)?.serialHash)
+
+    registry.invalidateActiveForPrimarySwitch()
+    val left = MousePodsCaptureFixtures.buildSampleDeviceConnectFrame(
+      locationId = 2, serialDataBase64 = serialData("LEFT")
+    )
+    session.handleIncomingPacket(left, 4_000_000, 4)
+    val leftHash = checkNotNull(registry.resolveActiveDevice(7)?.serialHash)
+    assertTrue(rightHash != leftHash)
   }
 
   @Test
@@ -583,6 +612,28 @@ class ProtocolAndDecoderTests {
     assertEquals(listOf(-53251, -81102, 19001), listOf(result.rawX, result.rawY, result.rawZ))
     assertFalse(result.unitsVerifiedFromDescriptor)
     assertTrue(packet.contentEquals(result.originalReport))
+  }
+
+  @Test
+  fun `AirPods raw packet keeps the descriptor identified microsecond clock`() {
+    fun bytes(hex: String): ByteArray = hex.filterNot(Char::isWhitespace)
+      .chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+    val descriptor = HidReportDescriptorParser.parse(bytes(
+      "05 20 09 73 a1 01 85 01 27 ff ff ff 7f 17 00 00 00 80 55 0b " +
+        "0a 53 04 75 20 95 01 81 02 0a 54 04 81 02 0a 55 04 81 02 55 0e 0a 34 04 81 02 " +
+        "06 0c ff 09 09 24 14 45 02 75 02 81 02 55 00 45 01 09 0a 75 01 81 02 75 05 81 01 " +
+        "09 0b 44 75 10 81 02 06 00 ff 09 23 a1 00 06 15 ff 09 02 75 40 81 02 c0 c0"
+    ))
+    val result = checkNotNull(AccelerometerDecoder.decode(
+      payload = bytes("0001fd2fffff32c3feff394a00004b0b000000d11a5f12f5cd00000000"),
+      parsedDescriptor = descriptor, reportIdHint = 1, sessionId = "test", sensorId = "right",
+      earbudSide = EarbudSide.RIGHT, segmentId = 1, sampleIndex = 1, sensorTimestampRaw = null,
+      hostMonotonicNs = 1, hostUtcMs = 1, statusFlags = null, rawPacketIndex = 1
+    ))
+    assertEquals(listOf(-53251, -81102, 19001), listOf(result.rawX, result.rawY, result.rawZ))
+    assertEquals(0xCDF5125FL, result.sensorTimestampRaw)
+    assertEquals(0xCDF5125FL * 1_000L, result.sensorTimestampNs)
+    assertFalse(result.unitsVerifiedFromDescriptor)
   }
 
   @Test

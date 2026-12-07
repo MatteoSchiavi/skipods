@@ -495,12 +495,15 @@ class DualSensorCoordinator(
   }
 
   private fun logRawSample(sample: AirPodsRawSample) {
+    if (!connectionManager.logPacketDetails && sample.sensorTimestampNs != null &&
+      sample.earbudSide != EarbudSide.UNKNOWN) return
     UsbDiagnostics.record("raw_sample") { mapOf(
       "session_id" to sample.sessionId, "sensor_id" to sample.sensorId, "side" to sample.earbudSide.name,
       "stream" to sample.streamKind, "connection_segment" to sample.connectionSegmentId,
       "sensor_segment" to sample.segmentId, "packet_index" to sample.rawPacketIndex,
       "sub_packet_index" to sample.subPacketIndex, "sample_index" to sample.sampleIndex,
-      "sensor_timestamp_raw" to sample.sensorTimestampRaw, "host_monotonic_ns" to sample.hostMonotonicNs,
+      "sensor_timestamp_raw" to sample.sensorTimestampRaw, "sensor_timestamp_ns" to sample.sensorTimestampNs,
+      "host_monotonic_ns" to sample.hostMonotonicNs,
       "raw_x" to sample.rawX, "raw_y" to sample.rawY, "raw_z" to sample.rawZ,
       "physical_x" to sample.physicalX, "physical_y" to sample.physicalY, "physical_z" to sample.physicalZ,
       "units" to sample.units, "units_verified" to sample.unitsVerifiedFromDescriptor,

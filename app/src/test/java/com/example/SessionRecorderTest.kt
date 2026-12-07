@@ -61,7 +61,7 @@ class SessionRecorderTest {
       )
 
       UsbDiagnostics.record("outside_before")
-      val id = recorder.startSession("Offline diagnostics", SamplingConfig()).getOrThrow()
+      val id = recorder.startSession("Offline diagnostics", SamplingConfig(airPodsIncludeRaw = true)).getOrThrow()
       assertFalse(recorder.setOperatingMode(OperatingMode.DEEP_DIAGNOSTICS))
       assertFalse(connection.logPacketDetails)
       UsbDiagnostics.record("test_telemetry") { mapOf("side" to "LEFT") }
@@ -73,6 +73,7 @@ class SessionRecorderTest {
       val dir = File(repository.sessionsRoot, id)
       val metadata = checkNotNull(JsonSerializer.sessionMetadataFromJson(File(dir, "metadata.json").readText()))
       assertEquals(OperatingMode.SKI_ENDURANCE, metadata.operatingMode)
+      assertTrue(metadata.samplingConfig.airPodsIncludeRaw)
       val journal = File(dir, UsbDiagnostics.SESSION_FILE).readLines().map { checkNotNull(JsonSerializer.parseObject(it)) }
       val kinds = journal.map { it["type"] }
       assertEquals("session_diagnostics_started", kinds.first())

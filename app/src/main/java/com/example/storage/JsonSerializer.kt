@@ -73,7 +73,8 @@ object JsonSerializer {
     appendLine("""    "linear_acceleration_hz": ${m.samplingConfig.linearAccelerationHz},""")
     appendLine("""    "pressure_hz": ${m.samplingConfig.pressureHz},""")
     appendLine("""    "max_batch_latency_ms": ${m.samplingConfig.maxBatchLatencyMs},""")
-    appendLine("""    "airpods_target_hz": ${m.samplingConfig.airPodsTargetHz}""")
+    appendLine("""    "airpods_target_hz": ${m.samplingConfig.airPodsTargetHz},""")
+    appendLine("""    "airpods_include_raw": ${m.samplingConfig.airPodsIncludeRaw}""")
     appendLine("""  },""")
     appendLine("""  "equipment": {""")
     appendLine("""    "ski_model": ${escape(m.skiModel)},""")
@@ -128,7 +129,8 @@ object JsonSerializer {
       linearAccelerationHz = (sc["linear_acceleration_hz"] as? Number)?.toInt() ?: 50,
       pressureHz = (sc["pressure_hz"] as? Number)?.toInt() ?: 5,
       maxBatchLatencyMs = (sc["max_batch_latency_ms"] as? Number)?.toInt() ?: 100,
-      airPodsTargetHz = (sc["airpods_target_hz"] as? Number)?.toInt() ?: 100
+      airPodsTargetHz = (sc["airpods_target_hz"] as? Number)?.toInt() ?: 100,
+      airPodsIncludeRaw = sc["airpods_include_raw"] as? Boolean ?: false
     )
 
     val sessionId = map["session_id"] as? String ?: return null
