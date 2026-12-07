@@ -385,8 +385,9 @@ class ApexSkiViewModel(application: Application) : AndroidViewModel(application)
   }
 
   fun setOperatingMode(mode: OperatingMode) {
-    connectionManager.setOperatingMode(mode)
-    _statusBanner.value = "Operating mode: ${mode.label}"
+    if (sessionRecorder.setOperatingMode(mode)) {
+      _statusBanner.value = "Operating mode: ${mode.label}"
+    }
   }
 
   fun setFreshnessTimeoutMs(ms: Long) {

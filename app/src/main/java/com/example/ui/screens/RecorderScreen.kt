@@ -233,6 +233,7 @@ fun RecorderScreen(
             OperatingMode.entries.forEach { mode ->
               FilterChip(
                 selected = operatingMode == mode,
+                enabled = !rec.isRecording && !rec.isFinalizing,
                 onClick = { viewModel.setOperatingMode(mode) },
                 label = { Text(mode.label) }
               )

@@ -145,17 +145,6 @@ data class VirtualHidDevice(
     get() = resolvedServiceLabel.contains("cma") ||
       (isGenericFallbackName && rawDeviceId == AapProtocolConstants.FALLBACK_DEVICE_ID_CMA)
 
-  override fun equals(other: Any?): Boolean {
-    if (this === other) return true
-    if (other !is VirtualHidDevice) return false
-    return deviceId == other.deviceId &&
-      segmentId == other.segmentId &&
-      connectionSegmentId == other.connectionSegmentId &&
-      serviceName == other.serviceName
-  }
-
-  override fun hashCode(): Int =
-    31 * (31 * (31 * deviceId + segmentId) + connectionSegmentId) + serviceName.hashCode()
 }
 
 data class RemoteHidSubPacket(

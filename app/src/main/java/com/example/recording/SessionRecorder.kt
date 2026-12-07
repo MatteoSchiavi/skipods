@@ -24,6 +24,7 @@ import com.example.sensors.CircularIntervalTracker
 import com.example.sensors.DualSensorCoordinator
 import com.example.sensors.DualAcquisitionMode
 import com.example.sensors.FusedSampleContinuity
+import com.example.sensors.OperatingMode
 import com.example.sensors.SamplingConfig
 import com.example.storage.ExportManager
 import com.example.storage.JsonSerializer
@@ -202,6 +203,17 @@ class SessionRecorder(
   private val lastLeftWriteNs = AtomicLong(0)
   private val lastRightWriteNs = AtomicLong(0)
 
+  fun setOperatingMode(mode: OperatingMode): Boolean {
+    if (!lifecycleMutex.tryLock()) return false
+    try {
+      if (activeDir != null) return false
+      connectionManager.setOperatingMode(mode)
+      return true
+    } finally {
+      lifecycleMutex.unlock()
+    }
+  }
+
   suspend fun startSession(
     sessionNameInput: String,
     samplingConfig: SamplingConfig,
@@ -299,6 +311,7 @@ class SessionRecorder(
             val transport = connectionManager.transportDiagnostics.value
             mapOf(
               "session_id" to sessionId, "operating_mode" to opMode.name,
+              "packet_detail" to if (opMode == OperatingMode.SKI_ENDURANCE) "binary_with_anomalies_in_journal" else "full",
               "transport_state" to transport.state.name, "rx_mtu" to transport.negotiatedRxMtu,
               "tx_mtu" to transport.negotiatedTxMtu, "imu" to connectionManager.imuStreamStatus.value.name,
               "primary" to connectionManager.aapSession.primarySide.value.name,
@@ -541,7 +554,6 @@ class SessionRecorder(
         val finalMeta = meta.copy(
           endUtcMs = endUtc,
           endMonotonicNs = endMono,
-          operatingMode = connectionManager.operatingMode.value,
           dualMode = recordedAirPodMode()
         )
         File(dir, "metadata.json").writeSessionText(JsonSerializer.sessionMetadataToJson(finalMeta))
@@ -611,7 +623,7 @@ class SessionRecorder(
           streamStats = statsList,
           syncEstimates = driftEstimators.values.map { it.currentEstimate() },
           missingStreamsDocumented = missingList,
-          operatingMode = connectionManager.operatingMode.value,
+          operatingMode = meta?.operatingMode ?: connectionManager.operatingMode.value,
           pipelineMetrics = pipelineSnap,
           framesWithPreSessionBytes = framesWithPreSessionBytes,
           phoneFifoDrained = fifoDrained,

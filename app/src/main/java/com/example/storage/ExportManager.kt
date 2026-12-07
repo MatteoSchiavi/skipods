@@ -276,6 +276,8 @@ class ExportManager(
          - Verify SHA-256 checksums in manifest.json before Python post-processing.
       5. Diagnostic builds:
          - diagnostics.ndjson contains the app telemetry captured during this session.
+         - In Ski Endurance, read the binary streams for individual packets and samples.
+           The journal includes control commands, anomalies and periodic telemetry.
          - diagnostics_status.json reports whether the journal was sealed and any diagnostic drops.
       """.trimIndent()
     )

@@ -164,6 +164,7 @@ fun DeviceAndDiagnosticsScreen(
                 OperatingMode.entries.forEach { mode ->
                   FilterChip(
                     selected = operatingMode == mode,
+                    enabled = !recorder.isRecording && !recorder.isFinalizing,
                     onClick = { viewModel.setOperatingMode(mode) },
                     label = { Text(mode.label) },
                     modifier = Modifier.testTag("opmode_${mode.name.lowercase(Locale.US)}")

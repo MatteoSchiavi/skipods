@@ -31,6 +31,8 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertNotSame
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.nio.ByteBuffer
@@ -38,6 +40,21 @@ import java.nio.ByteOrder
 import kotlin.math.abs
 
 class ProtocolAndDecoderTests {
+
+  @Test
+  fun `reannounced motion service publishes the active endpoint used by stop and rate changes`() {
+    val registry = RemoteHidDeviceRegistry()
+    val session = AapSession(registry) {}
+    val right = MousePodsCaptureFixtures.buildSampleDeviceConnectFrame(deviceId = 7, locationId = 1)
+    session.handleIncomingPacket(right, 1_000_000, 1)
+    val original = registry.findDevmotion6Devices().single()
+
+    session.handleIncomingPacket(right, 2_000_000, 2)
+
+    val announced = registry.resolveActiveDevice(7)
+    assertNotSame(original, announced)
+    assertSame(announced, registry.findDevmotion6Devices().single())
+  }
 
   @Test
   fun `confirm connect asks for discovery only when the exact route is unannounced`() {

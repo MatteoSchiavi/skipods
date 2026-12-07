@@ -342,7 +342,10 @@ class DualSensorCoordinator(
         val repeatedTimestamp = prev != null && prev.connectionSegmentId == connSegId && prev.segmentId == segId &&
           decoded.sensorTimestampNs != null && decoded.sensorTimestampNs > 0L &&
           decoded.sensorTimestampNs == prev.sensorTimestampNs && unchanged
-        UsbDiagnostics.record("fused_sample") { mapOf(
+        val anomalousSample = isCounterDup || repeatedTimestamp || side == EarbudSide.UNKNOWN ||
+          decoded.qualityFlags and (FusedMotionDecoder.FLAG_NON_STANDARD_LENGTH or
+            FusedMotionDecoder.FLAG_QUAT_CLAMPED or FusedMotionDecoder.FLAG_ZERO_SENSOR_TIMESTAMP) != 0
+        if (connectionManager.logPacketDetails || anomalousSample) UsbDiagnostics.record("fused_sample") { mapOf(
           "session_id" to decoded.sessionId, "sensor_id" to decoded.sensorId, "side" to decoded.earbudSide.name,
           "connection_segment" to decoded.connectionSegmentId, "sensor_segment" to decoded.segmentId,
           "packet_index" to decoded.rawPacketIndex, "sub_packet_index" to decoded.subPacketIndex,

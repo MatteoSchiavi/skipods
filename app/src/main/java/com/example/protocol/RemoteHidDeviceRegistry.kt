@@ -154,6 +154,7 @@ class RemoteHidDeviceRegistry {
   }
 
   private fun publish() {
+    // Commands read this snapshot and validate against the exact active announcement.
     _activeDevices.value = activeByRoute.values.sortedWith(compareBy({ it.deviceId }, { it.headerSideFlag }))
     _historicalCatalog.value = historicalEntries.toList()
   }

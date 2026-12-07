@@ -25,7 +25,7 @@ enum class OperatingMode(val label: String, val description: String) {
   ),
   SKI_ENDURANCE(
     "Ski Endurance",
-    "Lossless binary recording with 1Hz aggregate stats, zero per-packet hex or UI churn"
+    "Pacchetti e campioni nei binari, statistiche e anomalie nel log diagnostico"
   )
 }
 

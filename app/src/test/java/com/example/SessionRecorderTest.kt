@@ -16,6 +16,7 @@ import com.example.sensors.AndroidSensorSource
 import com.example.sensors.DualSensorCoordinator
 import com.example.sensors.DualAcquisitionMode
 import com.example.sensors.MousePodsCaptureFixtures
+import com.example.sensors.OperatingMode
 import com.example.sensors.SamplingConfig
 import com.example.storage.ExportManager
 import com.example.storage.JsonSerializer
@@ -61,11 +62,17 @@ class SessionRecorderTest {
 
       UsbDiagnostics.record("outside_before")
       val id = recorder.startSession("Offline diagnostics", SamplingConfig()).getOrThrow()
+      assertFalse(recorder.setOperatingMode(OperatingMode.DEEP_DIAGNOSTICS))
+      assertFalse(connection.logPacketDetails)
       UsbDiagnostics.record("test_telemetry") { mapOf("side" to "LEFT") }
       recorder.stopSession().getOrThrow()
+      assertTrue(recorder.setOperatingMode(OperatingMode.DEEP_DIAGNOSTICS))
+      assertTrue(connection.logPacketDetails)
       UsbDiagnostics.record("outside_after")
 
       val dir = File(repository.sessionsRoot, id)
+      val metadata = checkNotNull(JsonSerializer.sessionMetadataFromJson(File(dir, "metadata.json").readText()))
+      assertEquals(OperatingMode.SKI_ENDURANCE, metadata.operatingMode)
       val journal = File(dir, UsbDiagnostics.SESSION_FILE).readLines().map { checkNotNull(JsonSerializer.parseObject(it)) }
       val kinds = journal.map { it["type"] }
       assertEquals("session_diagnostics_started", kinds.first())

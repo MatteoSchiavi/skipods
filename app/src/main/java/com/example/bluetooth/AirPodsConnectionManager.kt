@@ -135,6 +135,8 @@ class AirPodsConnectionManager(
   /** Synchronous non-blocking hooks for SessionRecorder & DualSensorCoordinator (zero silent drops). */
   @Volatile var onRawPacketForRecorder: ((TimestampedPacket) -> Unit)? = null
   @Volatile var onReassembledFrameForRecorder: ((AacpFrameReassembler.ReassembledFrame) -> Unit)? = null
+  internal val logPacketDetails: Boolean
+    get() = _operatingMode.value == OperatingMode.DEEP_DIAGNOSTICS || onRawPacketForRecorder == null
   @Volatile var onReportDispatched: ((DispatchedRemoteHidReport) -> Unit)? = null
   @Volatile var onStreamRequested: ((EarbudSide, String) -> Unit)? = null
   @Volatile var onStreamStopped: (() -> Unit)? = null
@@ -194,10 +196,12 @@ class AirPodsConnectionManager(
 
     aapSession.onReassembledFrame = { frame ->
       pipelineMetrics.stage3ReassembledAacpFrames.incrementAndGet()
-      UsbDiagnostics.record("aacp_frame") { mapOf(
-        "first_packet" to frame.firstPacketIndex, "last_packet" to frame.lastPacketIndex,
-        "bytes" to frame.bytes.size, "fragmented" to frame.wasFragmented, "coalesced" to frame.wasCoalesced
-      ) }
+      if (logPacketDetails || frame.wasFragmented || frame.wasCoalesced) {
+        UsbDiagnostics.record("aacp_frame") { mapOf(
+          "first_packet" to frame.firstPacketIndex, "last_packet" to frame.lastPacketIndex,
+          "bytes" to frame.bytes.size, "fragmented" to frame.wasFragmented, "coalesced" to frame.wasCoalesced
+        ) }
+      }
       onReassembledFrameForRecorder?.invoke(frame)
     }
 
@@ -205,11 +209,14 @@ class AirPodsConnectionManager(
     transport.onPacketCallback = { pkt ->
       betweenPackets {
         val currentSegment = pkt.segmentId == deviceRegistry.currentSegmentId()
-        UsbDiagnostics.record("bluetooth_packet") { mapOf(
-          "packet_index" to pkt.packetIndex, "direction" to pkt.direction.name,
-          "packet_monotonic_ns" to pkt.monotonicNs, "connection_segment" to pkt.segmentId,
-          "current_segment" to currentSegment, "payload_base64" to pkt.payload
-        ) }
+        val detailed = logPacketDetails
+        if (detailed || !currentSegment || pkt.direction == PacketDirection.TX) {
+          UsbDiagnostics.record("bluetooth_packet") { mapOf(
+            "packet_index" to pkt.packetIndex, "direction" to pkt.direction.name,
+            "packet_monotonic_ns" to pkt.monotonicNs, "connection_segment" to pkt.segmentId,
+            "current_segment" to currentSegment, "payload_base64" to pkt.payload
+          ) }
+        }
         if (!currentSegment) return@betweenPackets
         onRawPacketForRecorder?.invoke(pkt)
 
@@ -236,7 +243,7 @@ class AirPodsConnectionManager(
           }
           for (report in dispatched) {
             pipelineMetrics.stage4RemoteHidInputReports.incrementAndGet()
-            UsbDiagnostics.record("remote_hid_report") {
+            if (detailed || report.resolvedSide == EarbudSide.UNKNOWN) UsbDiagnostics.record("remote_hid_report") {
               val sub = report.subPacket
               mapOf(
                 "packet_index" to sub.rawPacketIndex, "sub_packet_index" to sub.subPacketIndex,
@@ -667,7 +674,7 @@ class AirPodsConnectionManager(
     sendRawServiceInterval(deviceRegistry.findRawAccelDevices(), "accel", targetHz)
 
   suspend fun applyRecordingImuRate(targetHz: Int) {
-    if (targetHz == requestedStreamHz && autoMotionEnabled) return
+    if (targetHz == requestedStreamHz && autoMotionEnabled && imuStreamStatus.value == ImuStreamStatus.LIVE) return
     val result = startImuStream(targetHz)
     if (transportDiagnostics.value.state == TransportConnectionState.CONNECTED && result.isFailure) {
       appendLog("Recording IMU target ${targetHz}Hz pending: ${result.exceptionOrNull()?.message}")
@@ -817,6 +824,10 @@ class AirPodsConnectionManager(
         } else {
           "Servizio disponibile per il solo lato $sides. Puoi registrare con questo AirPod."
         }
+        UsbDiagnostics.record("dual_stream_probe") {
+          mapOf("connection_segment" to connection, "sensor_segment" to segment,
+            "announced_sides" to sides, "outcome" to "independent_endpoints_missing")
+        }
       } else {
         val requestedAt = SystemClock.elapsedRealtimeNanos()
         val sent = requestDualImuStreams(connection, segment, found, targetHz)
@@ -875,7 +886,7 @@ class AirPodsConnectionManager(
     if (fused != null) {
       val key = "${fused.earbudSide.label}/${fused.sensorId}/${fused.connectionSegmentId}:${fused.segmentId}"
       benchmarkSamples?.getOrPut(key) { CircularIntervalTracker(24_000) }
-        ?.record(fused.sensorTimestampNs?.takeIf { it > 0L } ?: arrivalNs)
+        ?.record(arrivalNs)
     }
   }
 
@@ -899,12 +910,14 @@ class AirPodsConnectionManager(
     benchmarkJob = scope.launch {
       try {
         stopImuStream()
-        val stopRequested = SystemClock.elapsedRealtimeNanos()
+        delay(750)
+        val drainedAt = SystemClock.elapsedRealtimeNanos()
         delay(1000)
-        check(lastMotionNs <= stopRequested) { "Persistono stream di movimento dopo il comando di stop" }
+        check(lastMotionNs <= drainedAt) { "Persistono stream di movimento dopo il comando di stop" }
         startImuStream(targetHz).getOrThrow()
         delay(2000)
         val segment = deviceRegistry.currentSegmentId()
+        val sensorSegment = deviceRegistry.currentSensorSegmentId()
         val streams = linkedMapOf<String, CircularIntervalTracker>()
         val start = betweenPackets {
           benchmarkSamples = streams
@@ -916,7 +929,7 @@ class AirPodsConnectionManager(
           benchmarkSamples = null
           (SystemClock.elapsedRealtimeNanos() - start) / 1e9
         }
-        check(deviceRegistry.currentSegmentId() == segment &&
+        check(deviceRegistry.currentSegmentId() == segment && deviceRegistry.currentSensorSegmentId() == sensorSegment &&
           transportDiagnostics.value.state == TransportConnectionState.CONNECTED) { "Connessione cambiata durante la prova" }
         check(streams.isNotEmpty()) { "Nessun campione fused ricevuto nella finestra di misura" }
         val stats = streams.mapValues { it.value.snapshotInterval() }
