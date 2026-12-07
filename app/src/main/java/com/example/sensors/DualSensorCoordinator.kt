@@ -4,7 +4,6 @@ import com.example.diagnostics.UsbDiagnostics
 
 import android.os.SystemClock
 import com.example.bluetooth.AirPodsConnectionManager
-import com.example.bluetooth.TransportConnectionState
 import com.example.protocol.DispatchedRemoteHidReport
 import com.example.protocol.EarbudSide
 import com.example.protocol.InputReportOutcome
@@ -23,6 +22,10 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
+
+internal data class AirPodsSensorEpoch(val connection: Int, val sensor: Int)
+internal data class DualAirPodsEpochs(val left: AirPodsSensorEpoch, val right: AirPodsSensorEpoch)
+private data class TimedAirPodsSource(val epoch: AirPodsSensorEpoch, val sensorId: String)
 
 /**
  * Coordinates independent Left, Right, and Identity-Unknown AirPods RemoteHID streams alongside
@@ -139,10 +142,8 @@ class DualSensorCoordinator(
   // Track recent overlapping Left vs Right differences for controlled physical independence verification
   private var leftOnlyMotionPairs = 0
   private var rightOnlyMotionPairs = 0
-  private var verifiedConnectionSegment = -1
-  private var verifiedSensorSegment = -1
-  private var evidenceConnectionSegment = -1
-  private var evidenceSensorSegment = -1
+  private var verifiedEpochs: DualAirPodsEpochs? = null
+  private var evidenceEpochs: DualAirPodsEpochs? = null
   private var lastOverlapCheckNs = 0L
   private var lastPairedLeftNs = 0L
   private var lastPairedRightNs = 0L
@@ -200,6 +201,8 @@ class DualSensorCoordinator(
 
   fun resetPhysicalIndependenceVerification() = connectionManager.betweenPackets {
     dualPhysicalVerified = false
+    verifiedEpochs = null
+    evidenceEpochs = null
     leftOnlyMotionPairs = 0
     rightOnlyMotionPairs = 0
     lastOverlapCheckNs = 0
@@ -211,29 +214,21 @@ class DualSensorCoordinator(
 
   fun markDualIndependenceVerifiedIfOverlapping(): Boolean = connectionManager.betweenPackets {
     val now = monoClockNs()
-    val left = latestLeftForUi
-    val right = latestRightForUi
-    val conn = connectionManager.deviceRegistry.currentSegmentId()
-    val segment = connectionManager.deviceRegistry.currentSensorSegmentId()
-    val bothFresh = left != null && right != null &&
-      left.connectionSegmentId == conn && right.connectionSegmentId == conn &&
-      left.segmentId == segment && right.segmentId == segment &&
-      connectionManager.deviceRegistry.resolveActiveDevice(left.wireDeviceId, left.headerSideFlag)?.side == EarbudSide.LEFT &&
-      connectionManager.deviceRegistry.resolveActiveDevice(right.wireDeviceId, right.headerSideFlag)?.side == EarbudSide.RIGHT &&
-      now - lastLeftArrivalNs in 0..500_000_000L && now - lastRightArrivalNs in 0..500_000_000L
-    val verified = bothFresh && evidenceConnectionSegment == conn && evidenceSensorSegment == segment &&
-      leftOnlyMotionPairs >= 5 && rightOnlyMotionPairs >= 5
+    val epochs = independentEpochs(now, 500_000_000L) ?: overlappingFusedEpochs(now, 500_000_000L)
+    val verified = epochs != null && (epochs.left.connection != epochs.right.connection ||
+      (evidenceEpochs == epochs && leftOnlyMotionPairs >= 5 && rightOnlyMotionPairs >= 5))
     dualPhysicalVerified = verified
+    verifiedEpochs = epochs.takeIf { verified }
     if (verified) {
-      verifiedConnectionSegment = conn
-      verifiedSensorSegment = segment
-      _dualIndependenceNote.value = "Movimento separato registrato su entrambe le AirPods"
+      _dualIndependenceNote.value = "Campioni distinti e simultanei a sinistra e a destra"
     } else {
       _dualIndependenceNote.value = "Muovi un auricolare alla volta e tieni fermo l'altro. Sinistra: $leftOnlyMotionPairs · Destra: $rightOnlyMotionPairs"
     }
     UsbDiagnostics.record("dual_verification") {
       mapOf(
-        "verified" to verified, "connection_segment" to conn, "sensor_segment" to segment,
+        "verified" to verified, "left_connection_segment" to epochs?.left?.connection,
+        "right_connection_segment" to epochs?.right?.connection,
+        "left_sensor_segment" to epochs?.left?.sensor, "right_sensor_segment" to epochs?.right?.sensor,
         "left_only_motion_pairs" to leftOnlyMotionPairs, "right_only_motion_pairs" to rightOnlyMotionPairs
       )
     }
@@ -241,12 +236,43 @@ class DualSensorCoordinator(
     verified
   }
 
-  fun verifiedDualSegment(): Pair<Int, Int>? = connectionManager.betweenPackets {
-    val connection = connectionManager.deviceRegistry.currentSegmentId()
-    val segment = connectionManager.deviceRegistry.currentSensorSegmentId()
-    if (dualPhysicalVerified && verifiedConnectionSegment == connection && verifiedSensorSegment == segment) {
-      connection to segment
+  internal fun verifiedDualEpochs(): DualAirPodsEpochs? = connectionManager.betweenPackets {
+    val now = monoClockNs()
+    val freshness = _freshnessTimeoutMs.value * 1_000_000L
+    independentEpochs(now, freshness) ?: overlappingFusedEpochs(now, freshness)
+      ?.takeIf { dualPhysicalVerified && verifiedEpochs == it }
+  }
+
+  private fun freshFusedSource(sample: AirPodsFusedSample?, nowNs: Long, freshnessNs: Long): TimedAirPodsSource? {
+    if (sample == null || (sample.sensorTimestampNs ?: 0L) <= 0L ||
+      nowNs - sample.hostMonotonicNs !in 0..freshnessNs ||
+      !connectionManager.hasActiveSensorSegment(sample.connectionSegmentId, sample.segmentId)) return null
+    val devices = connectionManager.connectionForSegment(sample.connectionSegmentId)?.deviceRegistry
+    if (devices?.resolveActiveDevice(sample.wireDeviceId, sample.headerSideFlag)?.side != sample.earbudSide) return null
+    return TimedAirPodsSource(AirPodsSensorEpoch(sample.connectionSegmentId, sample.segmentId), sample.sensorId)
+  }
+
+  private fun independentEpochs(now: Long, freshness: Long): DualAirPodsEpochs? {
+    if (!connectionManager.hasIndependentPairSelection()) return null
+    fun source(side: EarbudSide, fused: AirPodsFusedSample?) =
+      freshFusedSource(fused, now, freshness) ?: connectionManager.freshRawMotion(side, now, freshness)?.let {
+        TimedAirPodsSource(AirPodsSensorEpoch(it.connectionSegmentId, it.segmentId), it.sensorId)
+      }
+    val left = source(EarbudSide.LEFT, latestLeftForUi) ?: return null
+    val right = source(EarbudSide.RIGHT, latestRightForUi) ?: return null
+    return if (left.epoch.connection != right.epoch.connection && left.sensorId != right.sensorId) {
+      DualAirPodsEpochs(left.epoch, right.epoch)
     } else null
+  }
+
+  private fun overlappingFusedEpochs(now: Long, freshness: Long): DualAirPodsEpochs? {
+    val left = latestLeftForUi ?: return null
+    val right = latestRightForUi ?: return null
+    val leftSource = freshFusedSource(left, now, freshness) ?: return null
+    val rightSource = freshFusedSource(right, now, freshness) ?: return null
+    if (leftSource.epoch != rightSource.epoch || leftSource.sensorId == rightSource.sensorId ||
+      (left.wireDeviceId == right.wireDeviceId && (left.headerSideFlag and 2) == (right.headerSideFlag and 2))) return null
+    return DualAirPodsEpochs(leftSource.epoch, rightSource.epoch)
   }
 
   fun processDispatchedReport(report: DispatchedRemoteHidReport) {
@@ -259,12 +285,13 @@ class DualSensorCoordinator(
     val dev = report.activeDevice
     val segId = report.sensorSegmentId
     val connSegId = report.connectionSegmentId
-    val metrics = connectionManager.pipelineMetrics
+    val sourceConnection = connectionManager.connectionForSegment(connSegId) ?: return
+    val metrics = sourceConnection.pipelineMetrics
 
     when {
       dev == null || (!dev.isDevmotion6 && !dev.isRawAccel && !dev.isRawGyro) -> {
         metrics.parserErrors.incrementAndGet()
-        connectionManager.aapSession.recordInputReportOutcome(
+        sourceConnection.aapSession.recordInputReportOutcome(
           InputReportOutcome.REJECTED,
           "Unclassified or non-IMU service '${dev?.accessoryService ?: dev?.serviceName}' (wireId=${sub.deviceId}, len=${sub.payload.size})"
         )
@@ -298,20 +325,20 @@ class DualSensorCoordinator(
 
         if (decoded == null) {
           metrics.parserErrors.incrementAndGet()
-          connectionManager.aapSession.recordInputReportOutcome(
+          sourceConnection.aapSession.recordInputReportOutcome(
             InputReportOutcome.REJECTED,
             "FusedMotionDecoder rejected pkt=#${sub.rawPacketIndex}.${sub.subPacketIndex} (wireId=${sub.deviceId}, len=${sub.payload.size})"
           )
           return
         }
 
-        connectionManager.observeMotion(arrivalNs, decoded)
+        sourceConnection.observeMotion(arrivalNs, decoded)
         metrics.stage5ValidDecodedSamples.incrementAndGet()
         metrics.hostIntervalTracker.record(arrivalNs)
         decoded.sensorTimestampNs?.takeIf { it > 0L }?.let { metrics.deviceIntervalTracker.record(it) }
 
         val counterInt = decoded.sampleCounter?.toInt()
-        val isCounterDup = side == connectionManager.aapSession.primarySide.value &&
+        val isCounterDup = side == sourceConnection.aapSession.primarySide.value &&
           metrics.counterTracker.record(counterInt, segId)
         if (isCounterDup) {
           metrics.duplicateReports.incrementAndGet()
@@ -323,7 +350,7 @@ class DualSensorCoordinator(
           EarbudSide.UNKNOWN -> latestUnknownForUi
         }
         val unchanged = prev != null && isFusedSampleUnchanged(prev, decoded)
-        connectionManager.aapSession.recordInputReportOutcome(
+        sourceConnection.aapSession.recordInputReportOutcome(
           if (unchanged) InputReportOutcome.UNCHANGED else InputReportOutcome.PROPAGATED
         )
 
@@ -359,7 +386,7 @@ class DualSensorCoordinator(
           "gravity_x" to decoded.gravityXG, "gravity_y" to decoded.gravityYG, "gravity_z" to decoded.gravityZG
         ) }
         if (repeatedTimestamp) return
-        connectionManager.observeFusedStream(decoded)
+        sourceConnection.observeFusedStream(decoded)
         when (side) {
           EarbudSide.LEFT -> {
             latestLeftForUi = decoded
@@ -416,7 +443,7 @@ class DualSensorCoordinator(
         )
         if (raw == null) {
           metrics.parserErrors.incrementAndGet()
-          connectionManager.aapSession.recordInputReportOutcome(
+          sourceConnection.aapSession.recordInputReportOutcome(
             InputReportOutcome.REJECTED,
             "AccelerometerDecoder rejected payloadLen=${sub.payload.size}"
           )
@@ -425,9 +452,10 @@ class DualSensorCoordinator(
         metrics.stage5ValidDecodedSamples.incrementAndGet()
         rawAccelTracker.record(arrivalNs)
         latestRawAccelForUi = raw
-        connectionManager.aapSession.recordInputReportOutcome(InputReportOutcome.PROPAGATED)
+        sourceConnection.aapSession.recordInputReportOutcome(InputReportOutcome.PROPAGATED)
         metrics.stage6SamplesDispatched.incrementAndGet()
-        connectionManager.observeMotion(arrivalNs)
+        sourceConnection.observeMotion(arrivalNs)
+        sourceConnection.observeRawStream(raw)
         logRawSample(raw)
         onRawForRecorder?.invoke(raw)
         if (_uiRawChannel.trySend(raw).isSuccess) {
@@ -466,7 +494,7 @@ class DualSensorCoordinator(
         )
         if (raw == null) {
           metrics.parserErrors.incrementAndGet()
-          connectionManager.aapSession.recordInputReportOutcome(
+          sourceConnection.aapSession.recordInputReportOutcome(
             InputReportOutcome.REJECTED,
             "GyroscopeDecoder rejected payloadLen=${sub.payload.size}"
           )
@@ -475,9 +503,10 @@ class DualSensorCoordinator(
         metrics.stage5ValidDecodedSamples.incrementAndGet()
         rawGyroTracker.record(arrivalNs)
         latestRawGyroForUi = raw
-        connectionManager.aapSession.recordInputReportOutcome(InputReportOutcome.PROPAGATED)
+        sourceConnection.aapSession.recordInputReportOutcome(InputReportOutcome.PROPAGATED)
         metrics.stage6SamplesDispatched.incrementAndGet()
-        connectionManager.observeMotion(arrivalNs)
+        sourceConnection.observeMotion(arrivalNs)
+        sourceConnection.observeRawStream(raw)
         logRawSample(raw)
         onRawForRecorder?.invoke(raw)
         if (_uiRawChannel.trySend(raw).isSuccess) {
@@ -519,9 +548,10 @@ class DualSensorCoordinator(
         (l.headerSideFlag and 2) == (r.headerSideFlag and 2)) ||
       (l.sensorTimestampNs ?: 0L) <= 0L || (r.sensorTimestampNs ?: 0L) <= 0L ||
       abs(l.hostMonotonicNs - r.hostMonotonicNs) > 40_000_000L) return
-    if (evidenceConnectionSegment != l.connectionSegmentId || evidenceSensorSegment != l.segmentId) {
-      evidenceConnectionSegment = l.connectionSegmentId
-      evidenceSensorSegment = l.segmentId
+    val epoch = AirPodsSensorEpoch(l.connectionSegmentId, l.segmentId)
+    val epochs = DualAirPodsEpochs(epoch, epoch)
+    if (evidenceEpochs != epochs) {
+      evidenceEpochs = epochs
       leftOnlyMotionPairs = 0
       rightOnlyMotionPairs = 0
       lastOverlapCheckNs = 0
@@ -541,8 +571,7 @@ class DualSensorCoordinator(
   }
 
   fun refreshStatuses(nowNs: Long = monoClockNs()) {
-    val diag = connectionManager.transportDiagnostics.value
-    if (diag.state != TransportConnectionState.CONNECTED) {
+    if (!connectionManager.hasConnectedAirPods()) {
       _leftStatus.value = StreamSourceState.DISCONNECTED
       _rightStatus.value = StreamSourceState.DISCONNECTED
       _unknownStatus.value = StreamSourceState.DISCONNECTED
@@ -550,18 +579,20 @@ class DualSensorCoordinator(
     }
 
     val timeoutNs = _freshnessTimeoutMs.value * 1_000_000L
-    val activeDevices = connectionManager.deviceRegistry.activeDevices.value
+    val activeDevices = connectionManager.connectedMotionDevices()
     val curSeg = connectionManager.deviceRegistry.currentSensorSegmentId()
 
-    val conn = connectionManager.deviceRegistry.currentSegmentId()
-    fun current(sample: AirPodsFusedSample?) = sample?.segmentId == curSeg && sample.connectionSegmentId == conn
+    fun current(sample: AirPodsFusedSample?) = sample != null &&
+      connectionManager.hasActiveSensorSegment(sample.connectionSegmentId, sample.segmentId)
     val leftCurrent = current(latestLeftForUi)
     val rightCurrent = current(latestRightForUi)
     val unknownCurrent = current(latestUnknownForUi)
-    val leftActive = leftCurrent && lastLeftArrivalNs > 0 && nowNs - lastLeftArrivalNs in 0..timeoutNs
-    val rightActive = rightCurrent && lastRightArrivalNs > 0 && nowNs - lastRightArrivalNs in 0..timeoutNs
+    val leftActive = (leftCurrent && lastLeftArrivalNs > 0 && nowNs - lastLeftArrivalNs in 0..timeoutNs) ||
+      connectionManager.freshRawMotion(EarbudSide.LEFT, nowNs, timeoutNs) != null
+    val rightActive = (rightCurrent && lastRightArrivalNs > 0 && nowNs - lastRightArrivalNs in 0..timeoutNs) ||
+      connectionManager.freshRawMotion(EarbudSide.RIGHT, nowNs, timeoutNs) != null
     val unknownActive = unknownCurrent && lastUnknownArrivalNs > 0 && nowNs - lastUnknownArrivalNs in 0..timeoutNs
-    val verified = dualPhysicalVerified && verifiedConnectionSegment == conn && verifiedSensorSegment == curSeg
+    val verified = verifiedDualEpochs() != null
 
     val prevLeft = _leftStatus.value
     val prevRight = _rightStatus.value
@@ -572,7 +603,7 @@ class DualSensorCoordinator(
       leftActive -> StreamSourceState.STREAM_ACTIVE
       leftCurrent && lastLeftArrivalNs > 0L -> StreamSourceState.STREAM_STALE
       requestedLeftInSeg == curSeg -> StreamSourceState.STREAM_REQUESTED
-      activeDevices.any { it.side == EarbudSide.LEFT && it.isDevmotion6 } -> StreamSourceState.DISCOVERED
+      activeDevices.any { it.side == EarbudSide.LEFT && (it.isDevmotion6 || it.isRawGyro) } -> StreamSourceState.DISCOVERED
       else -> StreamSourceState.UNAVAILABLE
     }
 
@@ -582,7 +613,7 @@ class DualSensorCoordinator(
       rightActive -> StreamSourceState.STREAM_ACTIVE
       rightCurrent && lastRightArrivalNs > 0L -> StreamSourceState.STREAM_STALE
       requestedRightInSeg == curSeg -> StreamSourceState.STREAM_REQUESTED
-      activeDevices.any { it.side == EarbudSide.RIGHT && it.isDevmotion6 } -> StreamSourceState.DISCOVERED
+      activeDevices.any { it.side == EarbudSide.RIGHT && (it.isDevmotion6 || it.isRawGyro) } -> StreamSourceState.DISCOVERED
       else -> StreamSourceState.UNAVAILABLE
     }
 
@@ -605,7 +636,7 @@ class DualSensorCoordinator(
   }
 
   private fun publishStatsAndLatestUi(nowNs: Long) {
-    val activeDevs = connectionManager.deviceRegistry.activeDevices.value
+    val activeDevs = connectionManager.connectedMotionDevices()
     val timeoutNs = _freshnessTimeoutMs.value * 1_000_000L
     val leftStatus = _leftStatus.value
     val rightStatus = _rightStatus.value
@@ -683,7 +714,7 @@ class DualSensorCoordinator(
     val hasRight = r in liveFusedStates
     val hasUnknown = u == StreamSourceState.IDENTITY_UNKNOWN
     return when {
-      hasLeft && hasRight && dualPhysicalVerified -> DualAcquisitionMode.PHONE_PLUS_DUAL
+      l == StreamSourceState.DUAL_VERIFIED && r == StreamSourceState.DUAL_VERIFIED -> DualAcquisitionMode.PHONE_PLUS_DUAL
       hasLeft && hasRight -> DualAcquisitionMode.PHONE_PLUS_DUAL_CANDIDATE
       hasLeft -> DualAcquisitionMode.PHONE_PLUS_LEFT
       hasRight -> DualAcquisitionMode.PHONE_PLUS_RIGHT

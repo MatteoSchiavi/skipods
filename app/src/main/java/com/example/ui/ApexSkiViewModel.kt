@@ -10,6 +10,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.ApexSkiApplication
 import com.example.BuildConfig
+import com.example.bluetooth.PairedDeviceInfo
 import com.example.calibration.CalibrationPhase
 import com.example.calibration.CalibrationTarget
 import com.example.protocol.AapSessionState
@@ -446,9 +447,26 @@ class ApexSkiViewModel(application: Application) : AndroidViewModel(application)
 
   fun testSimultaneousStreams() {
     if (recorderState.value.isRecording || recorderState.value.isFinalizing) return
+    if (connectionManager.hasIndependentPairSelection()) {
+      verifyDualIndependence()
+      return
+    }
     coordinator.resetPhysicalIndependenceVerification()
     viewModelScope.launch {
       connectionManager.runSimultaneousStreamsExperiment(50)
+    }
+  }
+
+  fun connectSecondAirPods(device: PairedDeviceInfo) {
+    if (recorderState.value.isRecording || recorderState.value.isFinalizing) return
+    if (!connectionManager.connectSecondPair(device)) {
+      _statusBanner.value = "Seleziona due coppie di AirPods con indirizzi Bluetooth distinti."
+    }
+  }
+
+  fun disconnectSecondAirPods() {
+    if (!recorderState.value.isRecording && !recorderState.value.isFinalizing) {
+      connectionManager.secondConnection.value?.disconnect()
     }
   }
 

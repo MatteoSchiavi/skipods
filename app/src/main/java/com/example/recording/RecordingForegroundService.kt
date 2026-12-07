@@ -225,7 +225,6 @@ class RecordingForegroundService : Service() {
       else -> "NOT_CHARGING"
     }
 
-    val apBattery = app.connectionManager.aapSession.battery.value
     val btState = app.connectionManager.transportDiagnostics.value.state.name
     val availMode = app.coordinator.currentDualMode().name
     val qPct = if (state.queueCapacity > 0) state.queueDepth * 100f / state.queueCapacity else 0f
@@ -236,8 +235,8 @@ class RecordingForegroundService : Service() {
       phoneBatteryPercent = pct,
       phoneBatteryTempC = tempC,
       phoneChargingState = chargingStr,
-      airPodLeftBatteryPercent = apBattery?.leftPercent?.takeIf { it in 1..100 },
-      airPodRightBatteryPercent = apBattery?.rightPercent?.takeIf { it in 1..100 },
+      airPodLeftBatteryPercent = app.connectionManager.batteryPercentFor(EarbudSide.LEFT),
+      airPodRightBatteryPercent = app.connectionManager.batteryPercentFor(EarbudSide.RIGHT),
       availableStorageBytes = state.availableStorageBytes,
       queueUtilizationPercent = qPct,
       bluetoothStatus = btState,

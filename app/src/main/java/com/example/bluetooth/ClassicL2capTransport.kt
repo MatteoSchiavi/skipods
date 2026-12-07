@@ -46,10 +46,10 @@ import java.util.concurrent.atomic.AtomicLong
  */
 class ClassicL2capTransport(
   private val context: Context,
+  override val transportId: String = "android_classic_l2cap_0x1001",
+  private val packetIndexCounter: AtomicLong = AtomicLong(),
   private val onProtocolLog: (String) -> Unit
 ) : BluetoothTransport {
-
-  override val transportId: String = "android_classic_l2cap_0x1001"
 
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
   private val connectMutex = Mutex()
@@ -62,7 +62,6 @@ class ClassicL2capTransport(
   private val _outgoingPackets = MutableSharedFlow<TimestampedPacket>(extraBufferCapacity = 128)
   override val outgoingPackets: Flow<TimestampedPacket> = _outgoingPackets.asSharedFlow()
 
-  private val packetIndexCounter = AtomicLong(0)
   private val rxPacketCounter = AtomicLong(0)
   private val txPacketCounter = AtomicLong(0)
   private val socketGeneration = AtomicLong(0)

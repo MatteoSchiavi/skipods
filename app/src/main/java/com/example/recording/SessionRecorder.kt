@@ -23,6 +23,8 @@ import com.example.sensors.AndroidSensorSample
 import com.example.sensors.CircularIntervalTracker
 import com.example.sensors.DualSensorCoordinator
 import com.example.sensors.DualAcquisitionMode
+import com.example.sensors.AirPodsSensorEpoch
+import com.example.sensors.DualAirPodsEpochs
 import com.example.sensors.FusedSampleContinuity
 import com.example.sensors.OperatingMode
 import com.example.sensors.SamplingConfig
@@ -112,12 +114,12 @@ private class WrittenStream(val requestedHz: Double) {
     private set
   var continuity: FusedSampleContinuity? = null
     private set
-  var firstValidFusedArrivalNs = Long.MAX_VALUE
+  var firstTimedArrivalNs = Long.MAX_VALUE
     private set
-  var lastValidFusedArrivalNs = Long.MIN_VALUE
+  var lastTimedArrivalNs = Long.MIN_VALUE
     private set
 
-  fun record(timestampNs: Long?, fused: AirPodsFusedSample?) {
+  fun record(timestampNs: Long?, fused: AirPodsFusedSample?, timedArrivalNs: Long?) {
     count++
     if (timestampNs != null && timestampNs > 0) {
       timestampCount++
@@ -126,10 +128,10 @@ private class WrittenStream(val requestedHz: Double) {
     if (fused != null) {
       val tracker = continuity ?: FusedSampleContinuity(requestedHz).also { continuity = it }
       tracker.observe(timestampNs, fused.sampleCounter)
-      if (timestampNs != null && timestampNs > 0) {
-        firstValidFusedArrivalNs = minOf(firstValidFusedArrivalNs, fused.hostMonotonicNs)
-        lastValidFusedArrivalNs = maxOf(lastValidFusedArrivalNs, fused.hostMonotonicNs)
-      }
+    }
+    if (timedArrivalNs != null) {
+      firstTimedArrivalNs = minOf(firstTimedArrivalNs, timedArrivalNs)
+      lastTimedArrivalNs = maxOf(lastTimedArrivalNs, timedArrivalNs)
     }
   }
 }
@@ -139,7 +141,7 @@ private sealed class RecordItem {
   data class FusedSample(val s: AirPodsFusedSample) : RecordItem()
   data class RawSample(val s: AirPodsRawSample) : RecordItem()
   data class Packet(val p: TimestampedPacket) : RecordItem()
-  data class Reassembled(val f: AacpFrameReassembler.ReassembledFrame) : RecordItem()
+  data class Reassembled(val f: AacpFrameReassembler.ReassembledFrame, val connectionSegment: Int) : RecordItem()
   data class Marker(val e: SessionEvent) : RecordItem()
   data class Anchor(val a: ClockAnchor) : RecordItem()
   data class Battery(val b: BatteryHealthSample) : RecordItem()
@@ -173,7 +175,7 @@ class SessionRecorder(
   private val sessionMetrics = AcquisitionPipelineMetrics()
   private val writtenStreams = linkedMapOf<WrittenStreamKey, WrittenStream>()
   private val signalObservationCounts = linkedMapOf<String, Long>()
-  private var firstWrittenRxIndex: Long? = null
+  private val firstWrittenRxIndices = mutableMapOf<Int, Long>()
   private var framesWithPreSessionBytes = 0L
   private var prerollChunks = 0
   private var pendingBytesAtStop = 0
@@ -192,7 +194,7 @@ class SessionRecorder(
   private var startMonotonicNs: Long = 0L
 
   private val driftEstimators = mutableMapOf<WrittenStreamKey, ClockDriftEstimator>()
-  private val verifiedDualSegments = mutableSetOf<Pair<Int, Int>>()
+  private val verifiedDualSegments = mutableSetOf<DualAirPodsEpochs>()
   private val phoneCount = AtomicLong(0)
   private val airPodCount = AtomicLong(0)
   private val packetCount = AtomicLong(0)
@@ -294,7 +296,7 @@ class SessionRecorder(
       lastAirPodWriteNs.set(0)
       lastLeftWriteNs.set(0)
       lastRightWriteNs.set(0)
-      firstWrittenRxIndex = null
+      firstWrittenRxIndices.clear()
       framesWithPreSessionBytes = 0
       pendingBytesAtStop = 0
       sessionMetrics.resetAll(monoNow)
@@ -315,6 +317,7 @@ class SessionRecorder(
               "transport_state" to transport.state.name, "rx_mtu" to transport.negotiatedRxMtu,
               "tx_mtu" to transport.negotiatedTxMtu, "imu" to connectionManager.imuStreamStatus.value.name,
               "primary" to connectionManager.aapSession.primarySide.value.name,
+              "second_connection_segment" to connectionManager.secondConnection.value?.deviceRegistry?.currentSegmentId(),
               "connection_segment" to connectionManager.deviceRegistry.currentSegmentId(),
               "sensor_segment" to connectionManager.deviceRegistry.currentSensorSegmentId(),
               "airpods_target_hz" to samplingConfig.airPodsTargetHz,
@@ -335,8 +338,8 @@ class SessionRecorder(
           connectionManager.onRawPacketForRecorder = { p ->
             enqueueControlOrRaw(RecordItem.Packet(p), "bt_raw_packet", p.packetIndex, null)
           }
-          connectionManager.onReassembledFrameForRecorder = { f ->
-            enqueueControlOrRaw(RecordItem.Reassembled(f), "aacp_reassembled_frame", f.lastPacketIndex, null)
+          connectionManager.onReassembledFrameForRecorder = { f, connection ->
+            enqueueControlOrRaw(RecordItem.Reassembled(f, connection), "aacp_reassembled_frame", f.lastPacketIndex, null)
           }
           coordinator.onFusedForRecorder = { sample ->
             if (!capturePaused) enqueueSample(
@@ -365,7 +368,7 @@ class SessionRecorder(
           isRecording = state.recordingError == null,
           activeSessionId = sessionId,
           sessionName = cleanName,
-          expectsAirPods = connectionManager.transportDiagnostics.value.state == TransportConnectionState.CONNECTED,
+          expectsAirPods = connectionManager.hasConnectedAirPods() || connectionManager.hasIndependentPairSelection(),
           expectedAirPodSides = expectedAirPodSides(),
           availableStorageBytes = queryAvailableStorageBytes(dir)
         )
@@ -388,7 +391,7 @@ class SessionRecorder(
           val segment = connectionManager.deviceRegistry.currentSegmentId()
           val primary = connectionManager.aapSession.primarySide.value
           val imu = connectionManager.imuStreamStatus.value
-          val verifiedDual = coordinator.verifiedDualSegment()
+          val verifiedDual = coordinator.verifiedDualEpochs()
           verifiedDual?.let { verifiedDualSegments.add(it) }
           if (connection != previousConnection || segment != previousSegment) {
             val marker = when {
@@ -416,8 +419,8 @@ class SessionRecorder(
             phoneSamplesWritten = phoneCount.get(),
             airPodSamplesWritten = airPodCount.get(),
             rawPacketsWritten = packetCount.get(),
-            expectsAirPods = state.expectsAirPods || connection == TransportConnectionState.CONNECTED,
-            expectedAirPodSides = if (verifiedDual != null) verifiedDualSides else emptySet(),
+            expectsAirPods = state.expectsAirPods || connectionManager.hasConnectedAirPods(),
+            expectedAirPodSides = expectedAirPodSides(),
             lastPhoneWriteNs = minOf(lastPhoneAccelWriteNs.get(), lastPhoneGyroWriteNs.get()),
             lastAirPodWriteNs = lastAirPodWriteNs.get(),
             lastLeftWriteNs = lastLeftWriteNs.get(),
@@ -531,7 +534,7 @@ class SessionRecorder(
           )
           val endMono = anchor.monotonicBeforeNs + (anchor.monotonicAfterNs - anchor.monotonicBeforeNs) / 2
           val ch = detachIngress()
-          pendingBytesAtStop = connectionManager.aapSession.frameReassembler.pendingBytes()
+          pendingBytesAtStop = connectionManager.pendingReassemblyBytes()
           sessionDecoderErrors = connectionManager.aapSession.totalDecoderErrors - decoderErrorsAtStart
           ch?.let { closingQueue = it }
           _state.update { it.copy(isRecording = false) }
@@ -549,7 +552,7 @@ class SessionRecorder(
       tickerJob?.cancelAndJoin()
       UsbDiagnostics.finishSession(dir, activeDiagnostics)
       activeDiagnostics = null
-      coordinator.verifiedDualSegment()?.let { verifiedDualSegments.add(it) }
+      coordinator.verifiedDualEpochs()?.let { verifiedDualSegments.add(it) }
 
       connectionManager.publishCoherentUiSnapshots()
 
@@ -603,8 +606,8 @@ class SessionRecorder(
       val missingList = buildList {
         val state = _state.value
         for (side in state.expectedAirPodSides) {
-          val name = "imu_${side.label.lowercase(Locale.ROOT)}_fused"
-          if (statsList.none { it.streamName == name }) add("$name (no samples written)")
+          val prefix = "imu_${side.label.lowercase(Locale.ROOT)}_"
+          if (statsList.none { it.streamName.startsWith(prefix) }) add("$prefix (no samples written)")
         }
         if (state.expectsAirPods && state.expectedAirPodSides.isEmpty() &&
           statsList.none { it.streamName.startsWith("imu_") && it.streamName.endsWith("_fused") }) {
@@ -612,7 +615,14 @@ class SessionRecorder(
         }
         if (state.expectsAirPods && meta?.samplingConfig?.airPodsIncludeRaw == true) {
           for (kind in listOf("accel", "gyro")) {
-            if (statsList.none { it.streamName.endsWith("_raw_$kind") }) add("airpods_raw_$kind (no samples written)")
+            if (state.expectedAirPodSides.isEmpty()) {
+              if (statsList.none { it.streamName.endsWith("_raw_$kind") }) add("airpods_raw_$kind (no samples written)")
+            } else {
+              for (side in state.expectedAirPodSides) {
+                val stream = "imu_${side.label.lowercase(Locale.ROOT)}_raw_$kind"
+                if (statsList.none { it.streamName == stream }) add("$stream (no samples written)")
+              }
+            }
           }
         }
         inventory.filter { !it.available }.forEach { add("${it.stringType} (hardware unavailable)") }
@@ -892,7 +902,8 @@ class SessionRecorder(
           val key = WrittenStreamKey("imu_${sample.earbudSide.label.lowercase(Locale.ROOT)}_raw_${sample.streamKind}",
             if (deviceTimestamp != null) "airpod_device" else "host_receive",
             sample.sensorId, sample.connectionSegmentId, sample.segmentId)
-          recordWrittenSample(key, requestedAirPodsHz, deviceTimestamp ?: sample.hostMonotonicNs)
+          recordWrittenSample(key, requestedAirPodsHz, deviceTimestamp ?: sample.hostMonotonicNs,
+            timedArrivalNs = sample.hostMonotonicNs.takeIf { deviceTimestamp != null })
           airPodCount.incrementAndGet()
           recordAirPodArrival(sample.earbudSide, sample.hostMonotonicNs)
           bytes
@@ -900,7 +911,7 @@ class SessionRecorder(
         is RecordItem.Packet -> {
           val bytes = packetWriter.write(item.p)
           if (item.p.direction == PacketDirection.RX) {
-            if (firstWrittenRxIndex == null) firstWrittenRxIndex = item.p.packetIndex
+            firstWrittenRxIndices.putIfAbsent(item.p.segmentId, item.p.packetIndex)
             sessionMetrics.stage1RawSocketReads.incrementAndGet()
             sessionMetrics.stage2RawBytesReceived.addAndGet(item.p.payload.size.toLong())
           }
@@ -909,7 +920,9 @@ class SessionRecorder(
         }
         is RecordItem.Reassembled -> {
           val bytes = reassembledWriter.value.write(item.f)
-          if (item.f.firstPacketIndex < (firstWrittenRxIndex ?: Long.MAX_VALUE)) framesWithPreSessionBytes++
+          if (item.f.firstPacketIndex < (firstWrittenRxIndices[item.connectionSegment] ?: Long.MAX_VALUE)) {
+            framesWithPreSessionBytes++
+          }
           sessionMetrics.stage3ReassembledAacpFrames.incrementAndGet()
           bytes
         }
@@ -958,9 +971,10 @@ class SessionRecorder(
     key: WrittenStreamKey,
     requestedHz: Double,
     timestampNs: Long?,
-    fused: AirPodsFusedSample? = null
+    fused: AirPodsFusedSample? = null,
+    timedArrivalNs: Long? = fused?.hostMonotonicNs?.takeIf { (timestampNs ?: 0L) > 0L }
   ) {
-    writtenStreams.getOrPut(key) { WrittenStream(requestedHz) }.record(timestampNs, fused)
+    writtenStreams.getOrPut(key) { WrittenStream(requestedHz) }.record(timestampNs, fused, timedArrivalNs)
     sessionMetrics.stage8SamplesWrittenToStorage.incrementAndGet()
     connectionManager.pipelineMetrics.stage8SamplesWrittenToStorage.incrementAndGet()
   }
@@ -968,11 +982,12 @@ class SessionRecorder(
   // A single stream can hand off to either earbud. Only verified dual acquisition requires both.
   private val verifiedDualSides = setOf(EarbudSide.LEFT, EarbudSide.RIGHT)
   private fun expectedAirPodSides(): Set<EarbudSide> =
-    if (coordinator.verifiedDualSegment() != null) verifiedDualSides else emptySet()
+    if (connectionManager.hasIndependentPairSelection() || coordinator.verifiedDualEpochs() != null) verifiedDualSides
+    else emptySet()
 
   private fun recordedAirPodMode(): DualAcquisitionMode {
-    val left = writtenStreams.filterKeys { it.name == "imu_left_fused" }
-    val right = writtenStreams.filterKeys { it.name == "imu_right_fused" }
+    val left = writtenStreams.filterKeys { it.name.startsWith("imu_left_") }
+    val right = writtenStreams.filterKeys { it.name.startsWith("imu_right_") }
     if (left.isEmpty() || right.isEmpty()) return when {
       left.isNotEmpty() -> DualAcquisitionMode.PHONE_PLUS_LEFT
       right.isNotEmpty() -> DualAcquisitionMode.PHONE_PLUS_RIGHT
@@ -982,24 +997,29 @@ class SessionRecorder(
 
     var overlapping = false
     for ((lKey, l) in left) {
-      val connection = lKey.connectionSegmentId ?: continue
-      val segment = lKey.segmentId ?: continue
+      val leftEpoch = lKey.epoch() ?: continue
       for ((rKey, r) in right) {
-        if (connection != rKey.connectionSegmentId || segment != rKey.segmentId ||
-          maxOf(l.firstValidFusedArrivalNs, r.firstValidFusedArrivalNs) >=
-          minOf(l.lastValidFusedArrivalNs, r.lastValidFusedArrivalNs)) continue
-        if ((connection to segment) in verifiedDualSegments) return DualAcquisitionMode.PHONE_PLUS_DUAL
+        val rightEpoch = rKey.epoch() ?: continue
+        if ((leftEpoch.connection == rightEpoch.connection && leftEpoch != rightEpoch) ||
+          maxOf(l.firstTimedArrivalNs, r.firstTimedArrivalNs) >=
+          minOf(l.lastTimedArrivalNs, r.lastTimedArrivalNs)) continue
+        if (DualAirPodsEpochs(leftEpoch, rightEpoch) in verifiedDualSegments) return DualAcquisitionMode.PHONE_PLUS_DUAL
         overlapping = true
       }
     }
     return if (overlapping) DualAcquisitionMode.PHONE_PLUS_DUAL_CANDIDATE else DualAcquisitionMode.PHONE_PLUS_ALTERNATING
   }
 
+  private fun WrittenStreamKey.epoch(): AirPodsSensorEpoch? {
+    val conn = connectionSegmentId ?: return null
+    return AirPodsSensorEpoch(conn, segmentId ?: return null)
+  }
+
   private fun recordAirPodArrival(side: EarbudSide, hostNs: Long) {
-    lastAirPodWriteNs.set(hostNs)
+    lastAirPodWriteNs.accumulateAndGet(hostNs, ::maxOf)
     when (side) {
-      EarbudSide.LEFT -> lastLeftWriteNs.set(hostNs)
-      EarbudSide.RIGHT -> lastRightWriteNs.set(hostNs)
+      EarbudSide.LEFT -> lastLeftWriteNs.accumulateAndGet(hostNs, ::maxOf)
+      EarbudSide.RIGHT -> lastRightWriteNs.accumulateAndGet(hostNs, ::maxOf)
       EarbudSide.UNKNOWN -> Unit
     }
   }

@@ -22,6 +22,7 @@ import com.example.protocol.RemoteHidDeviceRegistry
 import com.example.protocol.RemoteHidEncoder
 import com.example.protocol.VirtualHidDevice
 import com.example.sensors.AirPodsFusedSample
+import com.example.sensors.AirPodsRawSample
 import com.example.sensors.CircularIntervalTracker
 import com.example.sensors.AcquisitionPipelineMetrics
 import com.example.sensors.OperatingMode
@@ -46,6 +47,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 data class PacketMonitorEntry(
   val index: Long,
@@ -75,8 +77,16 @@ data class ThroughputBenchmarkResult(
  * bounded AACP frame reassembly, active-segment RemoteHID routing, OperatingMode control
  * (DEEP_DIAGNOSTICS vs SKI_ENDURANCE), and controlled dual-earbud/raw-IMU hardware experiments.
  */
-class AirPodsConnectionManager(
-  private val context: Context
+class AirPodsConnectionManager internal constructor(
+  private val context: Context,
+  private val transportFactory: (Int, AtomicLong, (String) -> Unit) -> BluetoothTransport = { link, indices, logger ->
+    val transportId = if (link == 0) "android_classic_l2cap_0x1001" else "android_classic_l2cap_0x1001_second"
+    ClassicL2capTransport(context, transportId, indices, logger)
+  },
+  private val link: Int = 0,
+  private val packetDispatchLock: Any = Any(),
+  private val packetIndices: AtomicLong = AtomicLong(),
+  private val connectionSegments: AtomicInteger = AtomicInteger(1)
 ) {
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
   private val commandMutex = Mutex()
@@ -99,6 +109,8 @@ class AirPodsConnectionManager(
 
   private val _selectedDevice = MutableStateFlow<PairedDeviceInfo?>(null)
   val selectedDevice: StateFlow<PairedDeviceInfo?> = _selectedDevice.asStateFlow()
+  private val _secondConnection = MutableStateFlow<AirPodsConnectionManager?>(null)
+  val secondConnection: StateFlow<AirPodsConnectionManager?> = _secondConnection.asStateFlow()
 
   private val _reconnectionHistory = MutableStateFlow<List<String>>(emptyList())
   val reconnectionHistory: StateFlow<List<String>> = _reconnectionHistory.asStateFlow()
@@ -112,7 +124,7 @@ class AirPodsConnectionManager(
   private val _pipelineSnapshot = MutableStateFlow(PipelineMetricsSnapshot())
   val pipelineSnapshot: StateFlow<PipelineMetricsSnapshot> = _pipelineSnapshot.asStateFlow()
 
-  val deviceRegistry = RemoteHidDeviceRegistry()
+  val deviceRegistry = RemoteHidDeviceRegistry(connectionSegments::incrementAndGet)
   val aapSession = AapSession(deviceRegistry) { message ->
     if (_operatingMode.value == OperatingMode.DEEP_DIAGNOSTICS || !message.startsWith("InputReport")) {
       appendLog(message)
@@ -122,7 +134,7 @@ class AirPodsConnectionManager(
   }
   val aapDiagnostics: StateFlow<AapDiagnosticsSnapshot> = aapSession.diagnosticsSnapshot
 
-  private val transport: BluetoothTransport = ClassicL2capTransport(context) { appendLog(it) }
+  private val transport: BluetoothTransport = transportFactory(link, packetIndices, ::appendLog)
   val transportDiagnostics: StateFlow<TransportDiagnostics> = transport.diagnostics
   private val _imuStreamStatus = MutableStateFlow(ImuStreamStatus.IDLE)
   val imuStreamStatus: StateFlow<ImuStreamStatus> = _imuStreamStatus.asStateFlow()
@@ -135,17 +147,26 @@ class AirPodsConnectionManager(
 
   /** Synchronous non-blocking hooks for SessionRecorder & DualSensorCoordinator (zero silent drops). */
   @Volatile var onRawPacketForRecorder: ((TimestampedPacket) -> Unit)? = null
-  @Volatile var onReassembledFrameForRecorder: ((AacpFrameReassembler.ReassembledFrame) -> Unit)? = null
+    set(value) {
+      field = value
+      _secondConnection.value?.onRawPacketForRecorder = value
+    }
+  @Volatile var onReassembledFrameForRecorder: ((AacpFrameReassembler.ReassembledFrame, Int) -> Unit)? = null
+    set(value) {
+      field = value
+      _secondConnection.value?.onReassembledFrameForRecorder = value
+    }
   internal val logPacketDetails: Boolean
     get() = _operatingMode.value == OperatingMode.DEEP_DIAGNOSTICS || onRawPacketForRecorder == null
   @Volatile var onReportDispatched: ((DispatchedRemoteHidReport) -> Unit)? = null
   @Volatile var onStreamRequested: ((EarbudSide, String) -> Unit)? = null
   @Volatile var onStreamStopped: (() -> Unit)? = null
 
-  private val packetDispatchLock = Any()
   private val pendingRxChunks = ArrayDeque<TimestampedPacket>()
   private val imuRecovery = ImuRecovery()
   private val fusedArrivals = mutableMapOf<EarbudSide, AirPodsFusedSample>()
+  private val rawAccelerometers = mutableMapOf<EarbudSide, AirPodsRawSample>()
+  private val rawGyroscopes = mutableMapOf<EarbudSide, AirPodsRawSample>()
   private var confirmReplySegment = -1
   private var confirmReplyRoutes = 0
   private var reopenedForImuOutage = false
@@ -154,7 +175,55 @@ class AirPodsConnectionManager(
   private var benchmarkSamples: MutableMap<String, CircularIntervalTracker>? = null
 
   internal fun <T> betweenPackets(action: () -> T): T = synchronized(packetDispatchLock, action)
-  internal fun capturePreroll(): List<TimestampedPacket> = betweenPackets { pendingRxChunks.toList() }
+  internal fun capturePreroll(): List<TimestampedPacket> = betweenPackets {
+    (pendingRxChunks + _secondConnection.value?.pendingRxChunks.orEmpty()).sortedBy { it.packetIndex }
+  }
+  internal fun pendingReassemblyBytes(): Int =
+    aapSession.frameReassembler.pendingBytes() +
+      (_secondConnection.value?.aapSession?.frameReassembler?.pendingBytes() ?: 0)
+
+  private val isConnected: Boolean get() = transportDiagnostics.value.state == TransportConnectionState.CONNECTED
+  internal fun hasConnectedAirPods(): Boolean = isConnected || _secondConnection.value?.isConnected == true
+  internal fun connectedMotionDevices(): List<VirtualHidDevice> =
+    deviceRegistry.activeDevices.value.takeIf { isConnected }.orEmpty() +
+      _secondConnection.value?.connectedMotionDevices().orEmpty()
+
+  internal fun connectionForSegment(id: Int): AirPodsConnectionManager? =
+    if (deviceRegistry.currentSegmentId() == id) this
+    else _secondConnection.value?.takeIf { it.deviceRegistry.currentSegmentId() == id }
+
+  internal fun hasActiveSensorSegment(connection: Int, sensorSegment: Int): Boolean =
+    connectionForSegment(connection)?.let { it.isConnected && it.deviceRegistry.currentSensorSegmentId() == sensorSegment } == true
+
+  internal fun hasIndependentPairSelection(): Boolean =
+    reconnectTarget != null && _secondConnection.value?.reconnectTarget != null
+
+  internal fun batteryPercentFor(side: EarbudSide): Int? {
+    val source = if (hasIndependentPairSelection()) {
+      listOfNotNull(this, _secondConnection.value).firstOrNull {
+        it.isConnected && it.aapSession.primarySide.value == side
+      } ?: return null
+    } else this
+    val battery = source.aapSession.battery.value ?: return null
+    return when (side) {
+      EarbudSide.LEFT -> battery.leftPercent
+      EarbudSide.RIGHT -> battery.rightPercent
+      EarbudSide.UNKNOWN -> null
+    }?.takeIf { it in 1..100 }
+  }
+
+  internal fun freshRawMotion(side: EarbudSide, now: Long, freshness: Long, after: Long = 0): AirPodsRawSample? =
+    betweenPackets {
+      val accel = rawAccelerometers[side]
+      val gyro = rawGyroscopes[side]
+      if (accel != null && gyro != null && accel.sensorId == gyro.sensorId &&
+        accel.connectionSegmentId == gyro.connectionSegmentId && accel.segmentId == gyro.segmentId &&
+        isConnected && deviceRegistry.currentSegmentId() == gyro.connectionSegmentId &&
+        deviceRegistry.currentSensorSegmentId() == gyro.segmentId &&
+        accel.hostMonotonicNs >= after && gyro.hostMonotonicNs >= after &&
+        now - accel.hostMonotonicNs in 0..freshness && now - gyro.hostMonotonicNs in 0..freshness) gyro
+      else _secondConnection.value?.freshRawMotion(side, now, freshness, after)
+    }
 
   private val packetRing = ArrayDeque<PacketMonitorEntry>(300)
   private val packetRingLock = Any()
@@ -208,7 +277,7 @@ class AirPodsConnectionManager(
           "bytes" to frame.bytes.size, "fragmented" to frame.wasFragmented, "coalesced" to frame.wasCoalesced
         ) }
       }
-      onReassembledFrameForRecorder?.invoke(frame)
+      onReassembledFrameForRecorder?.invoke(frame, deviceRegistry.currentSegmentId())
     }
 
     // Single synchronous sequential reader callback: preserves arrival order & reception-time identity
@@ -218,7 +287,7 @@ class AirPodsConnectionManager(
         val detailed = logPacketDetails
         if (detailed || !currentSegment || pkt.direction == PacketDirection.TX) {
           UsbDiagnostics.record("bluetooth_packet") { mapOf(
-            "packet_index" to pkt.packetIndex, "direction" to pkt.direction.name,
+            "packet_index" to pkt.packetIndex, "direction" to pkt.direction.name, "transport_id" to pkt.transportId,
             "packet_monotonic_ns" to pkt.monotonicNs, "connection_segment" to pkt.segmentId,
             "current_segment" to currentSegment, "payload_base64" to pkt.payload
           ) }
@@ -272,7 +341,7 @@ class AirPodsConnectionManager(
     scope.launch {
       transportDiagnostics.collect { diagnostics ->
         UsbDiagnostics.record("transport_state") { mapOf(
-          "state" to diagnostics.state.name, "blocker" to diagnostics.blocker.name,
+          "transport_id" to transport.transportId, "state" to diagnostics.state.name, "blocker" to diagnostics.blocker.name,
           "rx_mtu" to diagnostics.negotiatedRxMtu, "tx_mtu" to diagnostics.negotiatedTxMtu,
           "error" to diagnostics.lastErrorMessage
         ) }
@@ -326,6 +395,7 @@ class AirPodsConnectionManager(
       appendLog("OperatingMode -> DEEP_DIAGNOSTICS (full packet inspection enabled)")
     }
     publishCoherentUiSnapshots()
+    _secondConnection.value?.setOperatingMode(mode)
   }
 
   fun publishCoherentUiSnapshots() {
@@ -366,7 +436,8 @@ class AirPodsConnectionManager(
     }
     val bonded = runCatching { adapter.bondedDevices }.getOrNull().orEmpty()
     val list = bonded.map { dev -> mapPairedDevice(dev) }
-      .sortedByDescending { it.isLikelyAirPods3 }
+      .sortedWith(compareByDescending<PairedDeviceInfo> { it.name.contains("AirPods", ignoreCase = true) }
+        .thenByDescending { it.isLikelyAirPods3 }.thenBy { it.name }.thenBy { it.address })
     _pairedDevices.value = list
     val selectedAddress = _selectedDevice.value?.address
     _selectedDevice.value = list.firstOrNull { it.address == selectedAddress }
@@ -414,9 +485,34 @@ class AirPodsConnectionManager(
     device != null && reconnectTarget?.address == device.address
 
   @Synchronized
+  internal fun connectSecondPair(device: PairedDeviceInfo): Boolean {
+    val primaryAddress = reconnectTarget?.address ?: _selectedDevice.value?.address
+    if (link != 0 || primaryAddress == null || device.address == primaryAddress || !device.isLikelyAirPods3) return false
+    val other = betweenPackets {
+      _secondConnection.value ?: AirPodsConnectionManager(
+        context, transportFactory, 1, packetDispatchLock, packetIndices, connectionSegments
+      ).also { manager ->
+        manager.onRawPacketForRecorder = onRawPacketForRecorder
+        manager.onReassembledFrameForRecorder = onReassembledFrameForRecorder
+        manager.onReportDispatched = { report -> onReportDispatched?.invoke(report) }
+        manager.requestedStreamHz = requestedStreamHz
+        manager.setOperatingMode(_operatingMode.value)
+        _secondConnection.value = manager
+      }
+    }
+    other.selectDevice(device)
+    other.connectAndRunM0Diagnostic()
+    return true
+  }
+
+  @Synchronized
   fun connectAndRunM0Diagnostic(enableAutoReconnect: Boolean = true) {
     val target = _selectedDevice.value ?: run {
       appendLog("No Bluetooth device selected for M0 diagnostic.")
+      return
+    }
+    if (_secondConnection.value?.isCurrentBluetoothTarget(target) == true) {
+      appendLog("Scegli un indirizzo Bluetooth diverso per la prima coppia.")
       return
     }
     if (reconnectTarget?.address == target.address &&
@@ -447,6 +543,8 @@ class AirPodsConnectionManager(
       aapSession.reset()
       imuRecovery.reset()
       fusedArrivals.clear()
+      rawAccelerometers.clear()
+      rawGyroscopes.clear()
       if (!isReconnect) reopenedForImuOutage = false
       initializedImuConnection = -1
       publishImuStatus(ImuStreamStatus.IDLE)
@@ -541,7 +639,7 @@ class AirPodsConnectionManager(
       val now = SystemClock.elapsedRealtimeNanos()
       imuRecovery.arm(segment, now)
       val startRecovery = imuRecovery.startRecovery(now, manual)
-      val status = imuRecovery.status(now, hasService = deviceRegistry.findDevmotion6Devices().isNotEmpty())
+      val status = imuRecovery.status(now, hasService = motionEndpoints().any { it.isDevmotion6 || recordingRawEnabled })
       publishImuStatus(status)
       if (status == ImuStreamStatus.UNAVAILABLE && !reopenedForImuOutage &&
         (reconnectTarget?.isLikelyAirPods3 == true || aapSession.primarySide.value != EarbudSide.UNKNOWN)) {
@@ -554,12 +652,24 @@ class AirPodsConnectionManager(
 
     val (connection, segment) = recovery
     if (!shouldSendImuRecovery(connection, segment)) return
-    val targets = deviceRegistry.findDevmotion6Devices().filter { it.connectionSegmentId == connection && it.segmentId == segment }
+    val targets = motionEndpoints().filter {
+      it.connectionSegmentId == connection && it.segmentId == segment && (it.isDevmotion6 || recordingRawEnabled)
+    }
     if (targets.isEmpty()) {
       sendHostConnect(connection, "IMU service recovery", recoverySegment = segment)
     } else {
-      for (device in targets) activateDevmotionDevice(device, requestedStreamHz, "IMU stream recovery", duringRecovery = true)
+      for (device in targets.filter { it.isDevmotion6 }) {
+        activateDevmotionDevice(device, requestedStreamHz, "IMU stream recovery", duringRecovery = true)
+      }
+      if (recordingRawEnabled && shouldSendImuRecovery(connection, segment)) {
+        sendRawServiceInterval(targets.filter { it.isRawAccel || it.isRawGyro },
+          "recording recovery", requestedStreamHz, automatic = true)
+      }
     }
+  }
+
+  private fun motionEndpoints(): List<VirtualHidDevice> = deviceRegistry.activeDevices.value.filter {
+    it.isDevmotion6 || it.isRawAccel || it.isRawGyro
   }
 
   private fun claimStalledImuReconnect(connection: Int, sensorSegment: Int): Boolean = betweenPackets {
@@ -695,9 +805,11 @@ class AirPodsConnectionManager(
         "recording", targetHz, automatic = true
       )
     }
+    _secondConnection.value?.applyRecordingImuRate(targetHz, includeRaw)
   }
 
   suspend fun finishRecordingRaw() {
+    _secondConnection.value?.finishRecordingRaw()
     if (!recordingRawEnabled) return
     recordingRawEnabled = false
     sendRawServiceInterval(
@@ -754,6 +866,11 @@ class AirPodsConnectionManager(
   }
 
   suspend fun stopImuStream() {
+    stopLocalImuStream()
+    _secondConnection.value?.stopImuStream()
+  }
+
+  private suspend fun stopLocalImuStream() {
     betweenPackets {
       autoMotionEnabled = false
       imuRecovery.reset()
@@ -822,8 +939,11 @@ class AirPodsConnectionManager(
       val (connection, segment) = betweenPackets {
         deviceRegistry.currentSegmentId() to deviceRegistry.currentSensorSegmentId()
       }
-      fun endpoints() = deviceRegistry.findDevmotion6Devices().filter {
+      fun endpoints() = motionEndpoints().filter {
         it.side != EarbudSide.UNKNOWN && it.connectionSegmentId == connection && it.segmentId == segment
+      }
+      fun measurableSides(devices: List<VirtualHidDevice>) = devices.groupBy { it.side }.filterValues { sameSide ->
+        sameSide.any { it.isDevmotion6 } || (sameSide.any { it.isRawAccel } && sameSide.any { it.isRawGyro })
       }
       val initial = endpoints()
       if (initial.isEmpty() || transportDiagnostics.value.state != TransportConnectionState.CONNECTED) {
@@ -831,7 +951,7 @@ class AirPodsConnectionManager(
         return
       }
       _experimentSummary.value = "Prova doppio IMU: ricerca del secondo servizio in corso."
-      if (initial.map { it.side }.distinct().size < 2) {
+      if (measurableSides(initial).size < 2) {
         val routeBit = ((initial.first().headerSideFlag ushr 1) and 1) xor 1
         if (!sendHostConnect(connection, "dual discovery", sideBit = routeBit, requiredSensorSegment = segment)) {
           _experimentSummary.value = "Prova doppio IMU: richiesta al secondo servizio non inviata."
@@ -843,9 +963,9 @@ class AirPodsConnectionManager(
         _experimentSummary.value = "Il primario o la connessione è cambiato durante la prova doppia."
         return
       }
-      val found = endpoints()
-      if (found.map { it.side }.distinct().size < 2) {
-        val sides = found.map { it.side.label.lowercase(Locale.ROOT) }.distinct().joinToString(", ")
+      val found = measurableSides(endpoints())
+      if (found.size < 2) {
+        val sides = found.keys.joinToString(", ") { it.label.lowercase(Locale.ROOT) }
         _experimentSummary.value = if (sides.isEmpty()) {
           "Nessun servizio inerziale annunciato."
         } else {
@@ -859,7 +979,11 @@ class AirPodsConnectionManager(
         val requestedAt = SystemClock.elapsedRealtimeNanos()
         val sent = requestDualImuStreams(connection, segment, found, targetHz)
         if (sent) delay(1500L)
-        val sides = measuredFusedSides(connection, segment, requestedAt)
+        val sides = measuredFusedSides(connection, segment, requestedAt).toMutableSet()
+        val now = SystemClock.elapsedRealtimeNanos()
+        for (side in found.keys) {
+          if (freshRawMotion(side, now, 750_000_000L, requestedAt) != null) sides.add(side)
+        }
         _experimentSummary.value = if (sent) {
           if (sides.size == 2) {
             "Campioni ricevuti da entrambi. Muovi un AirPod alla volta, poi premi Verify Dual."
@@ -890,7 +1014,7 @@ class AirPodsConnectionManager(
   }
 
   private suspend fun requestDualImuStreams(
-    connection: Int, segment: Int, endpoints: List<VirtualHidDevice>, targetHz: Int
+    connection: Int, segment: Int, endpoints: Map<EarbudSide, List<VirtualHidDevice>>, targetHz: Int
   ): Boolean {
     val ready = betweenPackets {
       if (deviceRegistry.currentSegmentId() != connection ||
@@ -901,11 +1025,17 @@ class AirPodsConnectionManager(
       true
     }
     if (!ready) return false
-    val sidesStarted = mutableSetOf<EarbudSide>()
-    for (device in endpoints) {
-      if (activateDevmotionDevice(device, targetHz, "Dual devmotion6")) sidesStarted.add(device.side)
+    var started = 0
+    for (devices in endpoints.values) {
+      val fused = devices.firstOrNull { it.isDevmotion6 }
+      val sent = if (fused != null) {
+        activateDevmotionDevice(fused, targetHz, "Dual devmotion6")
+      } else {
+        sendRawServiceInterval(devices, "dual raw", targetHz).getOrDefault(0) == devices.size
+      }
+      if (sent) started++
     }
-    return sidesStarted.size == 2
+    return started == 2
   }
 
   internal fun observeMotion(arrivalNs: Long, fused: AirPodsFusedSample? = null) {
@@ -925,6 +1055,18 @@ class AirPodsConnectionManager(
     }
   }
 
+  internal fun observeRawStream(sample: AirPodsRawSample) {
+    val side = sample.earbudSide
+    if (side == EarbudSide.UNKNOWN || sample.sensorTimestampNs == null) return
+    val samples = if (sample.streamKind == "accel") rawAccelerometers else rawGyroscopes
+    samples[side] = sample
+    if (autoMotionEnabled && recordingRawEnabled &&
+      freshRawMotion(side, sample.hostMonotonicNs, 500_000_000L) != null) {
+      imuRecovery.observe(sample.segmentId, sample.hostMonotonicNs)
+      reopenedForImuOutage = false
+    }
+  }
+
   fun runThroughputBenchmark(durationSec: Int = 60, targetHz: Int = requestedStreamHz) {
     if (benchmarkJob?.isActive == true) return
     require(durationSec in 1..120 && targetHz in 1..200)
@@ -936,7 +1078,7 @@ class AirPodsConnectionManager(
     _benchmarkResult.value = inProgress
     benchmarkJob = scope.launch {
       try {
-        stopImuStream()
+        stopLocalImuStream()
         val stopRequested = SystemClock.elapsedRealtimeNanos()
         val drained = withTimeoutOrNull(10_000L) {
           while (SystemClock.elapsedRealtimeNanos() - maxOf(stopRequested, lastMotionNs) < 1_000_000_000L) {
@@ -1043,13 +1185,14 @@ class AirPodsConnectionManager(
     benchmarkJob?.cancel()
     scope.launch {
       connectionMutex.withLock {
-        runCatching { stopImuStream() }
+        runCatching { stopLocalImuStream() }
         transport.disconnect()
         betweenPackets {
           pendingRxChunks.clear()
           aapSession.reset()
           imuRecovery.reset()
           initializedImuConnection = -1
+          if (connectJob?.isActive != true) reconnectTarget = null
           publishImuStatus(ImuStreamStatus.IDLE)
         }
         appendLog("Bluetooth transport disconnected.")

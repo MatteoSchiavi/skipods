@@ -5,13 +5,23 @@ import android.hardware.Sensor
 import android.os.SystemClock
 import androidx.test.core.app.ApplicationProvider
 import com.example.bluetooth.AirPodsConnectionManager
+import com.example.bluetooth.BluetoothTransport
+import com.example.bluetooth.PacketDirection
+import com.example.bluetooth.PairedDeviceInfo
+import com.example.bluetooth.TimestampedPacket
+import com.example.bluetooth.TransportConnectionState
+import com.example.bluetooth.TransportDiagnostics
 import com.example.calibration.CalibrationEngine
 import com.example.diagnostics.UsbDiagnostics
 import com.example.protocol.AapProtocolConstants
+import com.example.protocol.EarbudSide
 import com.example.protocol.RemoteHidEncoder
+import com.example.recording.AirPodsSampleBinaryWriter
 import com.example.recording.SessionMarkerType
 import com.example.recording.SessionRecorder
 import com.example.sensors.AndroidSensorSample
+import com.example.sensors.AirPodsFusedSample
+import com.example.sensors.AirPodsRawSample
 import com.example.sensors.AndroidSensorSource
 import com.example.sensors.DualSensorCoordinator
 import com.example.sensors.DualAcquisitionMode
@@ -27,7 +37,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -38,6 +52,11 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.Base64
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 import java.util.zip.ZipFile
 
 @RunWith(RobolectricTestRunner::class)
@@ -124,6 +143,70 @@ class SessionRecorderTest {
   }
 
   @Test
+  fun `two bonded pairs keep distinct active streams and packet provenance in one dataset`() = runBlocking {
+    val context = ApplicationProvider.getApplicationContext<Application>()
+    val transports = ConcurrentHashMap<Int, RecorderTestTransport>()
+    val connection = AirPodsConnectionManager(context, transportFactory = { link, indices, _ ->
+      RecorderTestTransport(link, indices).also { transports[link] = it }
+    })
+    val phone = AndroidSensorSource(context)
+    val export = ExportManager(folder.root)
+    val repository = SessionRepository(folder.root, export)
+    val clock = AtomicLong(SystemClock.elapsedRealtimeNanos() + 1_000_000_000L)
+    val coordinator = DualSensorCoordinator(connection, phone, monoClockNs = clock::get)
+    val recorder = SessionRecorder(
+      context, coordinator, connection, CalibrationEngine(), ClockAnchorManager(), repository, export
+    )
+    val left = PairedDeviceInfo("AirPods Left", "12:34:56:78:AA:01", "12:34:XX:XX:AA:01", 12, 3, emptyList(), true, "test")
+    val right = left.copy(name = "AirPods Right", address = "12:34:56:78:AA:02", maskedAddress = "12:34:XX:XX:AA:02")
+    connection.selectDevice(left)
+    connection.connectAndRunM0Diagnostic()
+    assertFalse(connection.connectSecondPair(left))
+    assertTrue(connection.connectSecondPair(right))
+    withTimeout(3_000) {
+      while (transports.size != 2 || transports.values.any { it.connectionSegment == 0 }) delay(10)
+    }
+
+    val id = recorder.startSession("Two independent pairs", SamplingConfig(airPodsIncludeRaw = true)).getOrThrow()
+    val leftLink = checkNotNull(transports[0])
+    val rightLink = checkNotNull(transports[1])
+    leftLink.receive(MousePodsCaptureFixtures.buildSampleDeviceConnectFrame(locationId = 2), clock.addAndGet(5_000_000L))
+    rightLink.receive(rawConnect(4, "accel", 0x53), clock.addAndGet(5_000_000L))
+    rightLink.receive(rawConnect(5, "gyro", 0x57), clock.addAndGet(5_000_000L))
+    for (sample in 1..4) {
+      leftLink.receive(
+        MousePodsCaptureFixtures.buildDevmotion6InputReportFrame(sensorTimestampNs = sample * 10_000_000L),
+        clock.addAndGet(5_000_000L)
+      )
+      rightLink.receive(rawInput(4, sample * 10_000L), clock.addAndGet(1_000_000L))
+      rightLink.receive(rawInput(5, sample * 10_000L), clock.addAndGet(1_000_000L))
+    }
+    assertTrue(coordinator.verifiedDualEpochs() != null)
+    assertEquals(setOf(EarbudSide.LEFT, EarbudSide.RIGHT),
+      recorder.state.value.expectedAirPodSides)
+    rightLink.receive(MousePodsCaptureFixtures.buildSampleDeviceConnectFrame(locationId = 1), clock.addAndGet(5_000_000L))
+    rightLink.receive(MousePodsCaptureFixtures.buildDevmotion6InputReportFrame(), clock.addAndGet(5_000_000L))
+    recorder.stopSession().getOrThrow()
+
+    val dir = File(repository.sessionsRoot, id)
+    val metadata = checkNotNull(JsonSerializer.sessionMetadataFromJson(File(dir, "metadata.json").readText()))
+    assertEquals(DualAcquisitionMode.PHONE_PLUS_DUAL, metadata.dualMode)
+    val manifest = File(dir, "manifest.json").readText()
+    assertTrue(manifest.contains("raw_packets.bin") && manifest.contains("reassembled_frames.bin"))
+    val fused = mutableListOf<AirPodsFusedSample>()
+    val raw = mutableListOf<AirPodsRawSample>()
+    AirPodsSampleBinaryWriter.readAll(File(dir, "airpods_samples.bin"), { fused.add(it) }, { raw.add(it) })
+    assertEquals(5, fused.size)
+    assertEquals(8, raw.size)
+    assertEquals(4, fused.count { it.earbudSide == EarbudSide.LEFT && it.connectionSegmentId == leftLink.connectionSegment })
+    assertEquals(1, fused.count { it.earbudSide == EarbudSide.RIGHT && it.connectionSegmentId == rightLink.connectionSegment })
+    assertEquals(setOf(7), fused.map { it.wireDeviceId }.toSet())
+    assertTrue(raw.all { it.earbudSide == EarbudSide.RIGHT && it.connectionSegmentId == rightLink.connectionSegment })
+    assertEquals(13, (fused.map { it.rawPacketIndex } + raw.map { it.rawPacketIndex }).distinct().size)
+    assertEquals(8, raw.count { it.sensorTimestampNs != null })
+  }
+
+  @Test
   fun `each session writes its own samples and automatic boundaries`() = runBlocking {
     val context = ApplicationProvider.getApplicationContext<Application>()
     val connection = AirPodsConnectionManager(context)
@@ -197,5 +280,58 @@ class SessionRecorderTest {
   private fun assertDecoderErrors(dir: File, expected: Long) {
     val report = checkNotNull(JsonSerializer.parseObject(File(dir, "quality_report.json").readText()))
     assertEquals(expected, (report["decoder_errors"] as Number).toLong())
+  }
+}
+
+private fun rawConnect(id: Int, name: String, axis: Int): ByteArray {
+  val descriptor = listOf(
+    0x05, 0x20, 0x85, 0x01, 0x17, 0, 0, 0, 0x80, 0x27, 0xFF, 0xFF, 0xFF, 0x7F,
+    0x75, 0x20, 0x95, 0x01, 0x0A, axis, 0x04, 0x81, 0x02, 0x0A, axis + 1, 0x04, 0x81, 0x02,
+    0x0A, axis + 2, 0x04, 0x81, 0x02, 0x75, 0x38, 0x81, 0x01,
+    0x06, 0x15, 0xFF, 0x09, 0x02, 0x75, 0x40, 0x81, 0x02
+  ).map(Int::toByte).toByteArray()
+  return MousePodsCaptureFixtures.buildSampleDeviceConnectFrame(
+    deviceId = id, locationId = 1, serviceName = name,
+    reportDescriptorBase64 = Base64.getEncoder().encodeToString(descriptor)
+  )
+}
+
+private fun rawInput(id: Int, sensorUs: Long): ByteArray {
+  val body = ByteBuffer.allocate(4 + 4 + 29).order(ByteOrder.LITTLE_ENDIAN)
+  body.putInt(0)
+  body.putInt(id or (33 shl 7) or (2 shl 17))
+  body.put(0).put(1)
+  body.putLong(8 + 21, sensorUs)
+  return RemoteHidEncoder.encodeAacpFrame(AapProtocolConstants.RTBUDDY_DESCRIPTOR_SENSOR, body.array())
+}
+
+private class RecorderTestTransport(
+  link: Int,
+  private val indices: AtomicLong
+) : BluetoothTransport {
+  override val transportId = "test_bluetooth_$link"
+  override val diagnostics = MutableStateFlow(TransportDiagnostics())
+  override val incomingPackets = emptyFlow<TimestampedPacket>()
+  override val outgoingPackets = emptyFlow<TimestampedPacket>()
+  override var onPacketCallback: ((TimestampedPacket) -> Unit)? = null
+  @Volatile var connectionSegment = 0
+    private set
+
+  override suspend fun connect(deviceAddress: String, segmentId: Int): Result<Unit> {
+    diagnostics.value = diagnostics.value.copy(state = TransportConnectionState.CONNECTED)
+    connectionSegment = segmentId
+    return Result.success(Unit)
+  }
+
+  override suspend fun send(payload: ByteArray, segmentId: Int): Result<Unit> = Result.success(Unit)
+
+  override suspend fun disconnect() {
+    diagnostics.value = diagnostics.value.copy(state = TransportConnectionState.DISCONNECTED)
+  }
+
+  fun receive(frame: ByteArray, nowNs: Long) {
+    onPacketCallback?.invoke(
+      TimestampedPacket(indices.incrementAndGet(), nowNs, PacketDirection.RX, connectionSegment, transportId, frame)
+    )
   }
 }

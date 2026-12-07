@@ -61,6 +61,10 @@ fun DeviceAndDiagnosticsScreen(
   BackHandler(enabled = subTab == 1) { subTab = 0 }
 
   val paired by viewModel.pairedDevices.collectAsStateWithLifecycle()
+  val secondConnection by viewModel.connectionManager.secondConnection.collectAsStateWithLifecycle()
+  val secondDevice = secondConnection?.selectedDevice?.collectAsStateWithLifecycle()?.value
+  val secondTransport = secondConnection?.transportDiagnostics?.collectAsStateWithLifecycle()?.value
+  val secondImu = secondConnection?.imuStreamStatus?.collectAsStateWithLifecycle()?.value
   val selected by viewModel.selectedDevice.collectAsStateWithLifecycle()
   val diag by viewModel.transportDiagnostics.collectAsStateWithLifecycle()
   val imuStatus by viewModel.connectionManager.imuStreamStatus.collectAsStateWithLifecycle()
@@ -346,8 +350,21 @@ fun DeviceAndDiagnosticsScreen(
                   color = MistGray
                 )
               } else {
+                if (paired.count { it.isLikelyAirPods3 } >= 2) {
+                  Text("Per due scarponi, usa un sinistro di una coppia e un destro dell’altra.")
+                }
+                if (secondDevice != null && secondTransport?.state != TransportConnectionState.DISCONNECTED) {
+                  Text("Seconda coppia · ${secondDevice.name} · ${secondDevice.maskedAddress}")
+                  Text("Bluetooth ${secondTransport?.state?.name.orEmpty()} · ${secondImu?.label.orEmpty()}")
+                  OutlinedButton(
+                    onClick = viewModel::disconnectSecondAirPods,
+                    enabled = !recorder.isRecording && !recorder.isFinalizing
+                  ) { Text("Disconnetti seconda coppia") }
+                }
                 paired.forEach { dev ->
                   val isSel = selected?.address == dev.address
+                  val isSecond = secondDevice?.address == dev.address &&
+                    secondTransport?.state != TransportConnectionState.DISCONNECTED
                   Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -361,8 +378,17 @@ fun DeviceAndDiagnosticsScreen(
                         color = if (dev.isLikelyAirPods3) AlpineMint else MistGray
                       )
                     }
-                    OutlinedButton(onClick = { viewModel.connectionManager.selectDevice(dev) }) {
-                      Text(if (isSel) "Selected" else "Select")
+                    Column(horizontalAlignment = Alignment.End) {
+                      OutlinedButton(
+                        onClick = { viewModel.connectionManager.selectDevice(dev) },
+                        enabled = !isSecond && !recorder.isRecording && !recorder.isFinalizing
+                      ) { Text(if (isSel) "Selected" else "Select") }
+                      if (dev.isLikelyAirPods3 && selected != null && !isSel && !isSecond) {
+                        OutlinedButton(
+                          onClick = { viewModel.connectSecondAirPods(dev) },
+                          enabled = !recorder.isRecording && !recorder.isFinalizing
+                        ) { Text("Seconda coppia") }
+                      }
                     }
                   }
                 }

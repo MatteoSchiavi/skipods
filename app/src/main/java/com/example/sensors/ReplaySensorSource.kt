@@ -19,7 +19,8 @@ object MousePodsCaptureFixtures {
     serviceName: String = "devmotion6",
     generation: Int = 1,
     useAccessoryServiceKey: Boolean = true,
-    serialDataBase64: String? = null
+    serialDataBase64: String? = null,
+    reportDescriptorBase64: String = "BQEJAqEBCQ=="
   ): ByteArray {
     val serviceTag = if (useAccessoryServiceKey) {
       "<key>AccessoryService</key><string>$serviceName</string>"
@@ -41,7 +42,7 @@ object MousePodsCaptureFixtures {
         <key>MaxReportSize</key><integer>64</integer>
         $serviceTag
         <key>SerialNumber</key>$serialTag
-        <key>ReportDescriptor</key><data>BQEJAqEBCQ==</data>
+        <key>ReportDescriptor</key><data>$reportDescriptorBase64</data>
       </dict>
       </plist>
     """.trimIndent().toByteArray(Charsets.UTF_8)

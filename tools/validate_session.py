@@ -85,12 +85,12 @@ def phone_records(stream):
 
 def raw_records(stream):
     header(stream, b"AXPK", little=True)
-    for width, _, direction, _, id_len in records(stream, "<IqBiB"):
-        exact(stream, id_len)
+    for width, _, direction, segment, id_len in records(stream, "<IqBiB"):
+        transport = exact(stream, id_len)
         packet, payload_len = fields(stream, "<qI")
         if direction not in (0, 1) or width != 26 + id_len + payload_len or payload_len > 131072:
             raise ValueError(f"Invalid Bluetooth record at packet {packet}")
-        yield packet, direction, exact(stream, payload_len)
+        yield packet, direction, segment, transport, exact(stream, payload_len)
 
 
 def frame_records(stream):
@@ -262,19 +262,24 @@ def validate_dataset(files, open_file, database):
         elif size > durable_size:
             warnings.append(f"{name} has bytes beyond the last checkpoint")
 
-    database.execute("CREATE TABLE chunks (id INTEGER PRIMARY KEY, payload BLOB)")
+    database.execute("CREATE TABLE chunks (id INTEGER PRIMARY KEY, segment INTEGER, transport BLOB, payload BLOB)")
     database.execute("CREATE TABLE frames (id INTEGER PRIMARY KEY)")
     rx = frames = missing_chunks = missing_frames = 0
     if "raw_packets.bin" in files:
         with open_file(files["raw_packets.bin"]) as inp:
-            for packet, direction, payload in raw_records(inp):
+            for packet, direction, segment, transport, payload in raw_records(inp):
                 if direction == 0:
-                    database.execute("INSERT INTO chunks VALUES (?,?)", (packet, payload))
+                    database.execute("INSERT INTO chunks VALUES (?,?,?,?)", (packet, segment, transport, payload))
                     rx += 1
     if "reassembled_frames.bin" in files:
         with open_file(files["reassembled_frames.bin"]) as inp:
             for first, last, _, frame in frame_records(inp):
-                parts = database.execute("SELECT id, payload FROM chunks WHERE id BETWEEN ? AND ? ORDER BY id", (first, last)).fetchall()
+                parts = database.execute(
+                    "SELECT chunk.id, chunk.payload FROM chunks chunk JOIN chunks tail "
+                    "ON tail.id = ? AND chunk.segment = tail.segment AND chunk.transport = tail.transport "
+                    "WHERE chunk.id BETWEEN ? AND ? ORDER BY chunk.id",
+                    (last, first, last),
+                ).fetchall()
                 if not parts or parts[0][0] != first or parts[-1][0] != last:
                     missing_chunks += 1
                 elif frame not in b"".join(payload for _, payload in parts):

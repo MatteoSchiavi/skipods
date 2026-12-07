@@ -12,7 +12,7 @@ import java.util.concurrent.ConcurrentHashMap
  *    LEFT/RIGHT descriptors sharing the same wire device ID (e.g. id=7) are never reused.
  * 2. `historicalCatalog`: Immutable append-only discovery catalog across segments for diagnostics.
  */
-class RemoteHidDeviceRegistry {
+class RemoteHidDeviceRegistry(private val nextConnectionSegment: (() -> Int)? = null) {
 
   private data class Route(val wireId: Int, val sideBit: Int)
 
@@ -38,7 +38,7 @@ class RemoteHidDeviceRegistry {
 
   @Synchronized
   fun startNewSegment(): Int {
-    connectionSegmentId += 1
+    connectionSegmentId = nextConnectionSegment?.invoke() ?: (connectionSegmentId + 1)
     sensorSegmentId += 1
     clearActive()
     publish()
